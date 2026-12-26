@@ -309,6 +309,10 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	uniforms->setting[1] = GetShaderSettingValue(shaderInfo, 1, "SettingCurrentValue2");
 	uniforms->setting[2] = GetShaderSettingValue(shaderInfo, 2, "SettingCurrentValue3");
 	uniforms->setting[3] = GetShaderSettingValue(shaderInfo, 3, "SettingCurrentValue4");
+	uniforms->setting2[0] = GetShaderSettingValue(shaderInfo, 4, "SettingCurrentValue5");
+	uniforms->setting2[1] = GetShaderSettingValue(shaderInfo, 5, "SettingCurrentValue6");
+	uniforms->setting2[2] = GetShaderSettingValue(shaderInfo, 6, "SettingCurrentValue7");
+	uniforms->setting2[3] = GetShaderSettingValue(shaderInfo, 7, "SettingCurrentValue8");
 }
 
 static std::string ReadShaderSrc(const Path &filename) {
@@ -399,11 +403,60 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 	return true;
 }
 
+// Advance shaders: SettingDefineN in the ini injects "#define NAME <int>"
+// (ReShade-style preprocessor control). Pipelines are rebuilt from scratch in
+// UpdatePostShader() on every GPU_CONFIG_CHANGED, with no name-only cache, so
+// changing a define setting in the UI and notifying is enough to recompile.
+static bool IsValidDefineName(const std::string &name) {
+	if (name.empty() || (name[0] >= '0' && name[0] <= '9')) {
+		return false;
+	}
+	for (char c : name) {
+		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static std::string InjectSettingDefines(const std::string &src, const ShaderInfo *shaderInfo) {
+	if (src.empty()) {
+		return src;
+	}
+	std::string defines;
+	for (size_t i = 0; i < ARRAY_SIZE(shaderInfo->settings); ++i) {
+		const auto &setting = shaderInfo->settings[i];
+		if (setting.defineName.empty()) {
+			continue;
+		}
+		if (!IsValidDefineName(setting.defineName)) {
+			WARN_LOG(Log::FrameBuf, "Ignoring invalid SettingDefine '%s' in shader '%s'", setting.defineName.c_str(), shaderInfo->section.c_str());
+			continue;
+		}
+		char suffix[32];
+		snprintf(suffix, sizeof(suffix), "SettingCurrentValue%d", (int)i + 1);
+		const int value = (int)lroundf(GetShaderSettingValue(shaderInfo, (int)i, suffix));
+		defines += "#define " + setting.defineName + " " + std::to_string(value) + "\n";
+	}
+	if (defines.empty()) {
+		return src;
+	}
+	// #version must stay first if the shader declares one.
+	if (src.rfind("#version", 0) == 0) {
+		const size_t eol = src.find('\n');
+		if (eol != std::string::npos) {
+			return src.substr(0, eol + 1) + defines + src.substr(eol + 1);
+		}
+	}
+	return defines + src;
+}
+
 bool PresentationCommon::CompilePostShader(const ShaderInfo *shaderInfo, Draw::Pipeline **outPipeline) const {
 	_assert_(shaderInfo);
 
-	std::string vsSourceGLSL = ReadShaderSrc(shaderInfo->vertexShaderFile);
-	std::string fsSourceGLSL = ReadShaderSrc(shaderInfo->fragmentShaderFile);
+	std::string vsSourceGLSL = InjectSettingDefines(ReadShaderSrc(shaderInfo->vertexShaderFile), shaderInfo);
+	std::string fsSourceGLSL = InjectSettingDefines(ReadShaderSrc(shaderInfo->fragmentShaderFile), shaderInfo);
 	if (vsSourceGLSL.empty() || fsSourceGLSL.empty()) {
 		return false;
 	}
@@ -432,8 +485,9 @@ bool PresentationCommon::CompilePostShader(const ShaderInfo *shaderInfo, Draw::P
 		{ "u_time", 3, 3, UniformType::FLOAT4, offsetof(PostShaderUniforms, time) },
 		{ "u_timeDelta", 4, 4, UniformType::FLOAT4, offsetof(PostShaderUniforms, timeDelta) },
 		{ "u_setting", 5, 5, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting) },
-		{ "u_video", 6, 6, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
-		{ "u_vr", 7, 7, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
+		{ "u_setting2", 6, 6, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting2) },
+		{ "u_video", 7, 7, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
+		{ "u_vr", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
 	} };
 
 	Draw::Pipeline *pipeline = CreatePipeline({ vs, fs }, true, &postShaderDesc);

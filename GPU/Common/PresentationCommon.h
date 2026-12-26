@@ -35,6 +35,7 @@ struct PostShaderUniforms {
 	float time[4];
 	float timeDelta[4];
 	float setting[4];
+	float setting2[4];
 	float video; float pad[3];
 	float vr;
 	// Used on Direct3D9.

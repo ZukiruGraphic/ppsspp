@@ -57,6 +57,13 @@ private:
 	UI::Choice *postProcChoice_ = nullptr;
 	std::string shaderNames_[256];
 	std::deque<bool> settingsVisible_;  // vector<bool> is an insane bitpacked specialization! Not to be used with checkboxes!
+	// Advance shaders group. Proxies for CheckBox/PopupMultiChoice, rebuilt in CreateViews.
+	std::deque<bool> advanceEnabled_;
+	std::deque<bool> advanceSettingsVisible_;
+	std::deque<bool> advanceToggleValues_;
+	std::deque<int> advanceCycleValues_;
+	std::deque<std::vector<std::string>> advanceCycleOptions_;
+	std::deque<std::vector<const char *>> advanceCycleChoicePtrs_;
 };
 
 class PostProcScreen : public UI::ListPopupScreen {

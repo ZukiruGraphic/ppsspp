@@ -49,6 +49,21 @@ struct ShaderInfo {
 	bool requires60fps;
 	// Takes previous frame as input (for blending effects.)
 	bool usePreviousFrame;
+	// Advance shader (from PSP/SHADERS/ADVANCE, or Advance=True in the ini).
+	// Listed in the Advance shaders group instead of the regular list.
+	bool advance = false;
+	// Needs the depth / normal buffers bound (sampler3 / sampler4).
+	// The buffers themselves are a later phase; for now these are
+	// informational and shown in the UI.
+	bool requiresDepth = false;
+	bool requiresNormal = false;
+
+	enum class SettingType {
+		Slider,
+		Toggle,
+		Value,
+		Cycle,
+	};
 
 	struct Setting {
 		std::string name;
@@ -56,11 +71,14 @@ struct ShaderInfo {
 		float maxValue;
 		float minValue;
 		float step;
+		SettingType type = SettingType::Slider;
+		// Cycle only: labels for the selector, index is stored as the value.
+		std::vector<std::string> options;
+		// If set, injected as "#define <defineName> <int value>" before compile.
+		std::string defineName;
 	};
-	Setting settings[4];
-
-	// TODO: Add support for all kinds of fun options like mapping the depth buffer,
-	// SRGB texture reads, etc.  prev shader?
+	// Settings 1-4 land in u_setting, 5-8 in u_setting2.
+	Setting settings[8];
 
 	bool operator == (const std::string &other) const {
 		return name == other;

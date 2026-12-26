@@ -181,6 +181,9 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 					}
 					section.Get("60fps", &info.requires60fps);
 					section.Get("UsePreviousFrame", &info.usePreviousFrame);
+					section.Get("Advance", &info.advance);
+					section.Get("RequiresDepth", &info.requiresDepth);
+					section.Get("RequiresNormal", &info.requiresNormal);
 
 					if (info.parent == "Off")
 						info.parent.clear();
@@ -203,6 +206,21 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 						section.Get(StringFromFormat("SettingMinValue%d", i + 1).c_str(), &setting.minValue);
 						section.Get(StringFromFormat("SettingMaxValue%d", i + 1).c_str(), &setting.maxValue);
 						section.Get(StringFromFormat("SettingStep%d", i + 1).c_str(), &setting.step);
+						std::string settingType;
+						if (section.Get(StringFromFormat("SettingType%d", i + 1).c_str(), &settingType)) {
+							if (strcasecmp(settingType.c_str(), "toggle") == 0) {
+								setting.type = ShaderInfo::SettingType::Toggle;
+							} else if (strcasecmp(settingType.c_str(), "value") == 0) {
+								setting.type = ShaderInfo::SettingType::Value;
+							} else if (strcasecmp(settingType.c_str(), "cycle") == 0) {
+								setting.type = ShaderInfo::SettingType::Cycle;
+							}
+						}
+						std::string settingOptions;
+						if (section.Get(StringFromFormat("SettingOptions%d", i + 1).c_str(), &settingOptions)) {
+							SplitString(settingOptions, '|', setting.options, true);
+						}
+						section.Get(StringFromFormat("SettingDefine%d", i + 1).c_str(), &setting.defineName);
 					}
 
 					// Let's ignore shaders we can't support. TODO: Not a very good check
@@ -304,6 +322,7 @@ void ReloadAllPostShaderInfo(Draw::DrawContext *draw) {
 	std::vector<Path> directories;
 	directories.push_back(Path("shaders"));  // For VFS
 	directories.push_back(GetSysDirectory(DIRECTORY_CUSTOM_SHADERS));
+	directories.push_back(GetSysDirectory(DIRECTORY_CUSTOM_SHADERS) / "ADVANCE");
 	LoadPostShaderInfo(draw, directories);
 }
 

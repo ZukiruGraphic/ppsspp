@@ -583,6 +583,157 @@ void DisplayLayoutScreen::CreateViews() {
 		}
 	}
 
+	// Advance shaders: toggle list + per-shader controls from PSP/SHADERS/ADVANCE.
+	// They run in the same chain as postprocessing shaders (vPostShaderNames).
+	leftColumn->Add(new ItemHeader(gr->T("Advance shaders")));
+	ReloadAllPostShaderInfo(screenManager()->getDrawContext());
+	std::vector<ShaderInfo> advanceShaders;
+	for (const auto &info : GetAllPostShaderInfo()) {
+		if (info.advance && info.visible) {
+			advanceShaders.push_back(info);
+		}
+	}
+	advanceEnabled_.assign(advanceShaders.size(), false);
+	if (advanceSettingsVisible_.size() != advanceShaders.size()) {
+		advanceSettingsVisible_.assign(advanceShaders.size(), false);
+	}
+	advanceToggleValues_.clear();
+	advanceCycleValues_.clear();
+	advanceCycleOptions_.clear();
+	advanceCycleChoicePtrs_.clear();
+	if (advanceShaders.empty()) {
+		auto hint = leftColumn->Add(new Choice(gr->T("No advance shaders found"), "PSP/SHADERS/ADVANCE"));
+		hint->SetEnabled(false);
+	}
+	for (size_t a = 0; a < advanceShaders.size(); ++a) {
+		const ShaderInfo &info = advanceShaders[a];
+		const std::string section = info.section;
+		advanceEnabled_[a] = std::find(g_Config.vPostShaderNames.begin(), g_Config.vPostShaderNames.end(), section) != g_Config.vPostShaderNames.end();
+
+		LinearLayout *advanceRow = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT));
+		advanceRow->SetSpacing(4.0f);
+		leftColumn->Add(advanceRow);
+
+		std::string smallText;
+		if (info.requiresDepth && info.requiresNormal) {
+			smallText = "Depth + Normal";
+		} else if (info.requiresDepth) {
+			smallText = "Depth";
+		} else if (info.requiresNormal) {
+			smallText = "Normal";
+		}
+		CheckBox *toggle = advanceRow->Add(new CheckBox(&advanceEnabled_[a], PostShaderTranslateName(section), smallText, new LinearLayoutParams(1.0f)));
+		toggle->SetEnabledFunc([=] {
+			return !g_Config.bSkipBufferEffects && !enableStereo();
+		});
+		toggle->OnClick.Add([this, section, a](EventParams &e) {
+			if (advanceEnabled_[a]) {
+				if (std::find(g_Config.vPostShaderNames.begin(), g_Config.vPostShaderNames.end(), section) == g_Config.vPostShaderNames.end()) {
+					g_Config.vPostShaderNames.push_back(section);
+				}
+			} else {
+				g_Config.vPostShaderNames.erase(std::remove(g_Config.vPostShaderNames.begin(), g_Config.vPostShaderNames.end(), section), g_Config.vPostShaderNames.end());
+			}
+			FixPostShaderOrder(&g_Config.vPostShaderNames);
+			NotifyPostChanges();
+			RecreateViews();
+		});
+
+		bool hasSettings = false;
+		for (size_t i = 0; i < ARRAY_SIZE(info.settings); ++i) {
+			if (!info.settings[i].name.empty()) {
+				hasSettings = true;
+				break;
+			}
+		}
+		if (hasSettings) {
+			CheckBox *settingsButton = advanceRow->Add(new CheckBox(&advanceSettingsVisible_[a], ImageID("I_SLIDERS"), new LinearLayoutParams(0.0f)));
+			settingsButton->OnClick.Add([this](EventParams &e) {
+				RecreateViews();
+			});
+		}
+
+		if (!advanceSettingsVisible_[a]) {
+			continue;
+		}
+		LinearLayout *settingContainer = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT, UI::Margins(24.0f, 0.0f, 0.0f, 0.0f)));
+		leftColumn->Add(settingContainer);
+		for (size_t i = 0; i < ARRAY_SIZE(info.settings); ++i) {
+			const auto &setting = info.settings[i];
+			if (setting.name.empty()) {
+				continue;
+			}
+			const std::string key = StringFromFormat("%sSettingCurrentValue%d", section.c_str(), (int)i + 1);
+			const bool keyExisted = g_Config.mPostShaderSetting.find(key) != g_Config.mPostShaderSetting.end();
+			float &value = g_Config.mPostShaderSetting[key];
+			if (!keyExisted) {
+				value = setting.value;
+			}
+			const bool hasDefine = !setting.defineName.empty();
+			switch (setting.type) {
+			case ShaderInfo::SettingType::Toggle: {
+				advanceToggleValues_.push_back(value > 0.5f);
+				const size_t proxyIndex = advanceToggleValues_.size() - 1;
+				CheckBox *checkBox = settingContainer->Add(new CheckBox(&advanceToggleValues_[proxyIndex], ps->T(setting.name)));
+				checkBox->SetEnabledFunc([=] {
+					return !g_Config.bSkipBufferEffects && !enableStereo();
+				});
+				checkBox->OnClick.Add([this, key, proxyIndex, hasDefine](EventParams &e) {
+					g_Config.mPostShaderSetting[key] = advanceToggleValues_[proxyIndex] ? 1.0f : 0.0f;
+					if (hasDefine) {
+						NotifyPostChanges();
+					}
+				});
+				break;
+			}
+			case ShaderInfo::SettingType::Cycle: {
+				if (setting.options.empty()) {
+					// Fall through to a slider below.
+				} else {
+					int selected = (int)lroundf(value);
+					selected = std::max(0, std::min(selected, (int)setting.options.size() - 1));
+					advanceCycleValues_.push_back(selected);
+					advanceCycleOptions_.push_back(setting.options);
+					advanceCycleChoicePtrs_.emplace_back();
+					for (const auto &option : advanceCycleOptions_.back()) {
+						advanceCycleChoicePtrs_.back().push_back(option.c_str());
+					}
+					const size_t proxyIndex = advanceCycleValues_.size() - 1;
+					PopupMultiChoice *choice = settingContainer->Add(new PopupMultiChoice(&advanceCycleValues_[proxyIndex], ps->T(setting.name), advanceCycleChoicePtrs_.back().data(), 0, (int)setting.options.size(), I18NCat::NONE, screenManager()));
+					choice->SetEnabledFunc([=] {
+						return !g_Config.bSkipBufferEffects && !enableStereo();
+					});
+					choice->OnChoice.Add([this, key, proxyIndex, hasDefine](EventParams &e) {
+						g_Config.mPostShaderSetting[key] = (float)advanceCycleValues_[proxyIndex];
+						if (hasDefine) {
+							NotifyPostChanges();
+						}
+					});
+					break;
+				}
+				[[fallthrough]];
+			}
+			case ShaderInfo::SettingType::Slider:
+			case ShaderInfo::SettingType::Value:
+			default: {
+				PopupSliderChoiceFloat *settingValue = settingContainer->Add(new PopupSliderChoiceFloat(&value, setting.minValue, setting.maxValue, setting.value, ps->T(setting.name), setting.step, screenManager()));
+				// Define settings recompile on change, so no live updates while dragging.
+				settingValue->SetLiveUpdate(!hasDefine);
+				settingValue->SetHasDropShadow(false);
+				settingValue->SetEnabledFunc([=] {
+					return !g_Config.bSkipBufferEffects && !enableStereo();
+				});
+				if (hasDefine) {
+					settingValue->OnChange.Add([](EventParams &e) {
+						NotifyPostChanges();
+					});
+				}
+				break;
+			}
+			}
+		}
+	}
+
 	// With the game on a TV and the device held the other way, these would edit a layout that isn't shown.
 	DeviceOrientation gameOrientation;
 	if (GetGameOutputOrientation(screenManager(), &gameOrientation) && gameOrientation != GetDeviceOrientation()) {
@@ -606,6 +757,8 @@ void PostProcScreen::CreateViews() {
 			continue;
 		if (shaders_[i].isStereo != showStereoShaders_)
 			continue;
+		if (shaders_[i].advance && !showStereoShaders_)
+			continue;  // Advance shaders are managed in their own group.
 		if (shaders_[i].section == selectedName)
 			selected = (int)indexTranslation_.size();
 		items.push_back(std::string(ps->T(shaders_[i].section.c_str(), shaders_[i].name.c_str())));
