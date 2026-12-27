@@ -53,8 +53,7 @@ struct ShaderInfo {
 	// Listed in the Advance shaders group instead of the regular list.
 	bool advance = false;
 	// Needs the depth / normal buffers bound (sampler3 / sampler4).
-	// The buffers themselves are a later phase; for now these are
-	// informational and shown in the UI.
+	// Phase 2a generates them in PresentationCommon; also shown in the UI.
 	bool requiresDepth = false;
 	bool requiresNormal = false;
 

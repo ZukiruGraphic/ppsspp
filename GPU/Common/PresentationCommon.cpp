@@ -313,6 +313,13 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	uniforms->setting2[1] = GetShaderSettingValue(shaderInfo, 5, "SettingCurrentValue6");
 	uniforms->setting2[2] = GetShaderSettingValue(shaderInfo, 6, "SettingCurrentValue7");
 	uniforms->setting2[3] = GetShaderSettingValue(shaderInfo, 7, "SettingCurrentValue8");
+
+	// Advance shaders: the PSP projection near/far aren't known here, so
+	// depth linearization uses an assumed ratio (see docs/AdvanceShaders.md).
+	uniforms->depthParams[0] = 1.0f;    // assumed near
+	uniforms->depthParams[1] = 100.0f;  // assumed far
+	uniforms->depthParams[2] = 100.0f;  // far / near
+	uniforms->depthParams[3] = 6.0f;    // screen-space normal strength
 }
 
 static std::string ReadShaderSrc(const Path &filename) {
@@ -397,6 +404,19 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 				return false;
 			}
 		}
+	}
+
+	advanceBuffersNeeded_ = false;
+	for (const auto &info : postShaderInfo_) {
+		if (ShaderNeedsAdvanceBuffers(&info)) {
+			advanceBuffersNeeded_ = true;
+			break;
+		}
+	}
+	if (advanceBuffersNeeded_ && !CompileAdvancePipelines()) {
+		// Keep the chain running; sampler3/4 fall back to the source color.
+		ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
+		advanceBuffersNeeded_ = false;
 	}
 
 	usePostShader_ = true;
@@ -486,8 +506,9 @@ bool PresentationCommon::CompilePostShader(const ShaderInfo *shaderInfo, Draw::P
 		{ "u_timeDelta", 4, 4, UniformType::FLOAT4, offsetof(PostShaderUniforms, timeDelta) },
 		{ "u_setting", 5, 5, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting) },
 		{ "u_setting2", 6, 6, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting2) },
-		{ "u_video", 7, 7, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
-		{ "u_vr", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
+		{ "u_depthParams", 7, 7, UniformType::FLOAT4, offsetof(PostShaderUniforms, depthParams) },
+		{ "u_video", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
+		{ "u_vr", 9, 9, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
 	} };
 
 	Draw::Pipeline *pipeline = CreatePipeline({ vs, fs }, true, &postShaderDesc);
@@ -736,6 +757,14 @@ void PresentationCommon::DestroyPostShader() {
 	DoReleaseVector(postShaderPipelines_);
 	DoReleaseVector(postShaderFramebuffers_);
 	DoReleaseVector(previousFramebuffers_);
+	DoRelease(advanceDepthFramebuffer_);
+	DoRelease(advanceNormalFramebuffer_);
+	DoRelease(advanceDepthPipeline_);
+	DoRelease(advanceNormalPipeline_);
+	advanceBufferWidth_ = 0;
+	advanceBufferHeight_ = 0;
+	advanceBuffersNeeded_ = false;
+	advanceBuffersValid_ = false;
 	postShaderInfo_.clear();
 	postShaderFBOUsage_.clear();
 }
@@ -822,6 +851,189 @@ bool PresentationCommon::BindSource(int binding, bool bindStereo) {
 		_assert_(false);
 		return false;
 	}
+}
+
+
+// Advance shaders phase 2a: built-in fullscreen passes that turn the source
+// framebuffer's depth attachment into sampler3 (linearized depth) and
+// sampler4 (screen-space normal derived from that depth). True GE
+// normal/material MRT capture is phase 2b.
+static const char *advanceVertexShader = R"(
+#ifdef GL_ES
+precision mediump float;
+precision mediump int;
+#endif
+attribute vec4 a_position;
+attribute vec2 a_texcoord0;
+varying vec2 v_texcoord0;
+void main() {
+	v_texcoord0 = a_texcoord0;
+	gl_Position = a_position;
+}
+)";
+
+static const char *advanceDepthFragmentShader = R"(
+#ifdef GL_ES
+precision highp float;
+precision mediump int;
+#endif
+uniform sampler2D sampler0;
+uniform vec4 u_depthParams;
+varying vec2 v_texcoord0;
+void main() {
+	float raw = texture2D(sampler0, v_texcoord0).r;
+	float nearZ = u_depthParams.x;
+	float farZ = u_depthParams.y;
+	// Assumed-ratio linearization; raw is kept in .g for shaders that
+	// would rather do their own.
+	float lin = nearZ / max(farZ - raw * (farZ - nearZ), 0.0001);
+	gl_FragColor = vec4(clamp(lin, 0.0, 1.0), raw, 0.0, 1.0);
+}
+)";
+
+static const char *advanceNormalFragmentShader = R"(
+#ifdef GL_ES
+precision highp float;
+precision mediump int;
+#endif
+uniform sampler2D sampler0;
+uniform vec2 u_texelDelta;
+uniform vec4 u_depthParams;
+varying vec2 v_texcoord0;
+float linDepth(vec2 uv) { return texture2D(sampler0, uv).r; }
+void main() {
+	vec2 uv = v_texcoord0;
+	float dx = linDepth(uv + vec2(u_texelDelta.x, 0.0)) - linDepth(uv - vec2(u_texelDelta.x, 0.0));
+	float dy = linDepth(uv + vec2(0.0, u_texelDelta.y)) - linDepth(uv - vec2(0.0, u_texelDelta.y));
+	// Depth grows away from the camera. The y sign follows texture space;
+	// backends with flipped presentation may show green inverted.
+	vec3 n = normalize(vec3(-dx * u_depthParams.w, dy * u_depthParams.w, 1.0));
+	gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+}
+)";
+
+bool PresentationCommon::CompileAdvancePipelines() {
+	if (advanceDepthPipeline_ && advanceNormalPipeline_) {
+		return true;
+	}
+	UniformBufferDesc postShaderDesc{ sizeof(PostShaderUniforms), {
+		{ "gl_HalfPixel", 0, -1, UniformType::FLOAT4, offsetof(PostShaderUniforms, gl_HalfPixel) },
+		{ "u_texelDelta", 1, 1, UniformType::FLOAT2, offsetof(PostShaderUniforms, texelDelta) },
+		{ "u_pixelDelta", 2, 2, UniformType::FLOAT2, offsetof(PostShaderUniforms, pixelDelta) },
+		{ "u_time", 3, 3, UniformType::FLOAT4, offsetof(PostShaderUniforms, time) },
+		{ "u_timeDelta", 4, 4, UniformType::FLOAT4, offsetof(PostShaderUniforms, timeDelta) },
+		{ "u_setting", 5, 5, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting) },
+		{ "u_setting2", 6, 6, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting2) },
+		{ "u_depthParams", 7, 7, UniformType::FLOAT4, offsetof(PostShaderUniforms, depthParams) },
+		{ "u_video", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
+		{ "u_vr", 9, 9, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
+	} };
+
+	auto compile = [&](const char *fsSrc, Draw::Pipeline **out) {
+		std::string vsError, fsError;
+		Draw::ShaderModule *vs = CompileShaderModule(ShaderStage::Vertex, GLSL_1xx, advanceVertexShader, &vsError);
+		Draw::ShaderModule *fs = CompileShaderModule(ShaderStage::Fragment, GLSL_1xx, fsSrc, &fsError);
+		if (!vs || !fs) {
+			ERROR_LOG(Log::FrameBuf, "Advance buffer shader failed: %s %s", vsError.c_str(), fsError.c_str());
+			if (vs) vs->Release();
+			if (fs) fs->Release();
+			return false;
+		}
+		*out = CreatePipeline({ vs, fs }, true, &postShaderDesc);
+		vs->Release();
+		fs->Release();
+		return *out != nullptr;
+	};
+
+	if (!advanceDepthPipeline_ && !compile(advanceDepthFragmentShader, &advanceDepthPipeline_)) {
+		return false;
+	}
+	if (!advanceNormalPipeline_ && !compile(advanceNormalFragmentShader, &advanceNormalPipeline_)) {
+		return false;
+	}
+	return true;
+}
+
+void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
+	advanceBuffersValid_ = false;
+	if (!advanceBuffersNeeded_ || !advanceDepthPipeline_ || !advanceNormalPipeline_) {
+		return;
+	}
+	if (!srcFramebuffer_) {
+		// Texture source (software rendering / video): no depth attachment.
+		return;
+	}
+	int w = 0, h = 0;
+	draw_->GetFramebufferDimensions(srcFramebuffer_, &w, &h);
+	if (w <= 0 || h <= 0) {
+		return;
+	}
+	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ || !advanceNormalFramebuffer_) {
+		DoRelease(advanceDepthFramebuffer_);
+		DoRelease(advanceNormalFramebuffer_);
+		advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_depth" });
+		advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_normal" });
+		advanceBufferWidth_ = w;
+		advanceBufferHeight_ = h;
+		if (!advanceDepthFramebuffer_ || !advanceNormalFramebuffer_) {
+			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance depth/normal buffers %dx%d", w, h);
+			return;
+		}
+	}
+
+	// Dummy info: the built-in passes only read u_texelDelta/u_depthParams.
+	ShaderInfo dummy{};
+	PostShaderUniforms uniforms;
+	CalculatePostShaderUniforms(w, h, w, h, &dummy, &uniforms);
+
+	Draw::Viewport viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f};
+
+	// Pass 1: source depth attachment -> linearized depth texture.
+	draw_->BindFramebufferAsRenderTarget(advanceDepthFramebuffer_, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "AdvanceDepth");
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, w, h);
+	draw_->BindFramebufferAsTexture(srcFramebuffer_, 0, Draw::Aspect::DEPTH_BIT, 0);
+	draw_->BindSamplerStates(0, 1, &samplerNearest_);
+	draw_->BindPipeline(advanceDepthPipeline_);
+	draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+	draw_->BindVertexBuffer(vdata_, vertsOffset);
+	draw_->Draw(4, 0);
+
+	// Pass 2: linearized depth -> screen-space normal.
+	draw_->BindFramebufferAsRenderTarget(advanceNormalFramebuffer_, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "AdvanceNormal");
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, w, h);
+	draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 0, Draw::Aspect::COLOR_BIT, 0);
+	draw_->BindSamplerStates(0, 1, &samplerNearest_);
+	draw_->BindPipeline(advanceNormalPipeline_);
+	draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+	draw_->BindVertexBuffer(vdata_, vertsOffset);
+	draw_->Draw(4, 0);
+
+	advanceBuffersValid_ = true;
+}
+
+void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler) {
+	if (!ShaderNeedsAdvanceBuffers(shaderInfo)) {
+		return;
+	}
+	if (advanceBuffersValid_ && advanceDepthFramebuffer_ && advanceNormalFramebuffer_) {
+		draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 3, Draw::Aspect::COLOR_BIT, 0);
+		draw_->BindFramebufferAsTexture(advanceNormalFramebuffer_, 4, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		// No depth available this frame: fall back to the source color so
+		// shaders still sample something defined.
+		BindSource(3, false);
+		BindSource(4, false);
+	}
+	// Phase 2a placeholders: material (sampler5) and vertex color/light
+	// (sampler6) are the original frame color until GE MRT capture lands.
+	BindSource(5, false);
+	BindSource(6, false);
+	draw_->BindSamplerStates(3, 1, &samplerNearest_);
+	draw_->BindSamplerStates(4, 1, &samplerNearest_);
+	draw_->BindSamplerStates(5, 1, &sampler);
+	draw_->BindSamplerStates(6, 1, &sampler);
 }
 
 void PresentationCommon::UpdateUniforms(bool hasVideo) {
@@ -1001,6 +1213,7 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		draw_->BindSamplerStates(1, 1, &sampler);
 		if (shaderInfo->usePreviousFrame)
 			draw_->BindSamplerStates(2, 1, &sampler);
+		BindAdvanceSamplers(shaderInfo, sampler);
 
 		draw_->BindVertexBuffer(vdata_, vertsOffset);
 		draw_->Draw(4, 0);
@@ -1026,6 +1239,10 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		verts[11] = {1.0f, y1, 0.0f, u1, v1, 0xFFFFFFFF}; // BR
 
 		draw_->UpdateBuffer(vdata_, (const uint8_t *)verts, 0, sizeof(verts), Draw::UPDATE_DISCARD);
+
+		// Advance depth/normal buffers, full-UV quad (verts 4-7) so they
+		// line up with sampler1 under the first pass's cropped UVs.
+		PrepareAdvanceBuffers((int)sizeof(Vertex) * 4);
 
 		for (size_t i = 0; i < postShaderFramebuffers_.size(); ++i) {
 			Draw::Pipeline *postShaderPipeline = postShaderPipelines_[i];
@@ -1312,6 +1529,9 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 	Draw::SamplerState *sampler = useNearest ? samplerNearest_ : samplerLinear_;
 	draw_->BindSamplerStates(0, 1, &sampler);
 	draw_->BindSamplerStates(1, 1, &sampler);
+	if (isFinalAtOutputResolution && previousFramebuffers_.empty() && !postShaderInfo_.empty()) {
+		BindAdvanceSamplers(&postShaderInfo_.back(), sampler);
+	}
 
 	auto setViewport = [&](float x, float y, float w, float h) {
 		Draw::Viewport viewport{ x, y, w, h, 0.0f, 1.0f };

@@ -202,7 +202,7 @@ struct VKRPipelineLayout {
 	VKRPipelineLayout &operator=(const VKRPipelineLayout &) = delete;
 	~VKRPipelineLayout();
 
-	enum { MAX_DESC_SET_BINDINGS = 5 };
+	enum { MAX_DESC_SET_BINDINGS = 8 };  // UBO + 7 texture slots (Advance shaders)
 	BindingType bindingTypes[MAX_DESC_SET_BINDINGS];
 
 	uint32_t bindingTypesCount = 0;

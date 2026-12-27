@@ -36,6 +36,9 @@ struct PostShaderUniforms {
 	float timeDelta[4];
 	float setting[4];
 	float setting2[4];
+	// Advance shaders: x/y assumed near/far for depth linearization,
+	// z = far/near ratio, w = screen-space normal strength.
+	float depthParams[4];
 	float video; float pad[3];
 	float vr;
 	// Used on Direct3D9.
@@ -206,6 +209,16 @@ protected:
 
 	bool BindSource(int binding, bool bindStereo);
 
+	// Advance shaders (phase 2a): linearized depth (sampler3) and
+	// depth-derived screen-space normal (sampler4), generated from the
+	// source framebuffer's depth attachment before the post chain runs.
+	bool CompileAdvancePipelines();
+	void PrepareAdvanceBuffers(int vertsOffset);
+	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);
+	static bool ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo) {
+		return shaderInfo && (shaderInfo->advance || shaderInfo->requiresDepth || shaderInfo->requiresNormal);
+	}
+
 	bool PrepareOverlayTexture(const OverlayLayout &layout);
 	void DrawOverlay(const OverlayLayout &layout, const OutputParams &output);
 
@@ -232,6 +245,16 @@ protected:
 	std::vector<Draw::Framebuffer *> postShaderFramebuffers_;
 	std::vector<ShaderInfo> postShaderInfo_;
 	std::vector<Draw::Framebuffer *> previousFramebuffers_;
+
+	// Advance shader buffers, sized to the source framebuffer.
+	Draw::Framebuffer *advanceDepthFramebuffer_ = nullptr;
+	Draw::Framebuffer *advanceNormalFramebuffer_ = nullptr;
+	Draw::Pipeline *advanceDepthPipeline_ = nullptr;
+	Draw::Pipeline *advanceNormalPipeline_ = nullptr;
+	int advanceBufferWidth_ = 0;
+	int advanceBufferHeight_ = 0;
+	bool advanceBuffersNeeded_ = false;
+	bool advanceBuffersValid_ = false;
 	
 	Draw::Pipeline *stereoPipeline_ = nullptr;
 	ShaderInfo *stereoShaderInfo_ = nullptr;

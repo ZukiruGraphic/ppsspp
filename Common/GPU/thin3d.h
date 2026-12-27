@@ -296,7 +296,8 @@ enum class ReadbackMode {
 	OLD_DATA_OK,  // Lets the backend return old results that won't need any waiting to get.
 };
 
-constexpr uint32_t MAX_TEXTURE_SLOTS = 3;
+// 0-2: post shader chain/previous frame. 3-6: Advance shaders depth/normal/material/vertex color.
+constexpr uint32_t MAX_TEXTURE_SLOTS = 7;
 
 struct FramebufferDesc {
 	int width;
