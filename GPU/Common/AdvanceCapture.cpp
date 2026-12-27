@@ -7,8 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <unordered_map>
 
 #include "Common/Log.h"
+#include "Common/TimeUtil.h"
 #include "Core/MemMap.h"
 #include "GPU/ge_constants.h"
 #include "GPU/GPUState.h"
@@ -20,22 +23,27 @@
 #include "GPU/Common/VertexReader.h"
 
 static bool g_advanceCaptureEnabled = false;
+static uint32_t g_advanceNeeds = ADVANCE_NEED_ALL;
 static AdvanceCaptureFrame g_advanceCaptureFrame;
 
 // Expanded triangle vertices per frame. A busy PSP scene is well under
 // this; the cap only guards against pathological accumulation when
 // presentation doesn't run for several frames.
-// 262k verts * 72 bytes = ~19MB replay buffer. The Vulkan thin3d Draw
+// 262k verts * 72 bytes = ~19MB replay buffer (40 bytes/vert in the
+// compact depth/normal-only layout). The Vulkan thin3d Draw
 // copies the whole bound buffer into the push pool on every draw call,
 // so replay cost scales with buffer size; keep this modest.
 static constexpr size_t MAX_CAPTURE_VERTS = 262144;
 
-void AdvanceCaptureSetEnabled(bool enabled) {
+void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs) {
 	if (enabled != g_advanceCaptureEnabled) {
 		INFO_LOG(Log::FrameBuf, "AdvanceCapture %s", enabled ? "enabled" : "disabled");
 	}
 	g_advanceCaptureEnabled = enabled;
+	g_advanceNeeds = needs ? needs : (uint32_t)ADVANCE_NEED_ALL;
 	if (!enabled) {
+		// Release the big buffers; the alpha mask cache is kept so
+		// re-enabling a test shader doesn't re-decode every texture.
 		g_advanceCaptureFrame = AdvanceCaptureFrame();
 	}
 }
@@ -44,8 +52,36 @@ bool AdvanceCaptureEnabled() {
 	return g_advanceCaptureEnabled;
 }
 
+uint32_t AdvanceCaptureNeeds() {
+	return g_advanceNeeds;
+}
+
 void AdvanceCaptureBeginFrame() {
-	g_advanceCaptureFrame = AdvanceCaptureFrame();
+	// Clear in place: assigning a fresh frame freed the vertex vectors
+	// every frame, so capture paid realloc+copy growth from zero on
+	// every single frame.
+	AdvanceCaptureFrame &frame = g_advanceCaptureFrame;
+	frame.verts.clear();
+	frame.vertsCompact.clear();
+	frame.draws.clear();
+	frame.alphaTextures.clear();
+	frame.nearZ = 0.0f;
+	frame.farZ = 0.0f;
+	frame.recordedDraws = 0;
+	frame.skippedDraws = 0;
+	frame.skippedThroughOrClear = 0;
+	frame.skippedNoDepth = 0;
+	frame.skippedBlended = 0;
+	frame.insideVerts = 0;
+	frame.noNormalVerts = 0;
+	frame.faceNormalTris = 0;
+	frame.alphaDraws = 0;
+	frame.alphaSkipped = 0;
+	frame.alphaCacheHits = 0;
+	frame.alphaCacheMisses = 0;
+	frame.captureTicks = 0;
+	frame.cameraHack = false;
+	frame.overflowed = false;
 }
 
 const AdvanceCaptureFrame &AdvanceCaptureGetFrame() {
@@ -297,6 +333,55 @@ static int DecodeTexelAlpha(const u8 *tex, int x, int y, int bufw, GETextureForm
 	}
 }
 
+// Cross-frame alpha mask cache. Decoding every alpha-tested texture
+// from PSP memory every frame (plus repacking/reuploading the atlas)
+// was the single biggest capture cost. Entries are keyed by texture
+// address/format/CLUT sample/test state plus a spread sample of the
+// texture bytes, so a texture whose contents change in place is
+// re-decoded (a change that dodges all samples can go stale until the
+// entry is evicted; masks only affect G-buffer discard, never color).
+struct AdvanceAlphaCacheEntry {
+	int result = -1;  // -1 no discard, -2 discard all, 0 = use tex
+	std::shared_ptr<const AdvanceAlphaTexture> tex;
+};
+static std::unordered_map<uint64_t, AdvanceAlphaCacheEntry> g_alphaCache;
+static std::deque<uint64_t> g_alphaCacheOrder;
+static size_t g_alphaCacheTexels = 0;
+static constexpr size_t MAX_ALPHA_CACHE_ENTRIES = 96;
+static constexpr size_t MAX_ALPHA_CACHE_TEXELS = 2u << 20;
+
+static void AlphaCacheInsert(uint64_t key, AdvanceAlphaCacheEntry entry) {
+	auto it = g_alphaCache.find(key);
+	if (it != g_alphaCache.end()) {
+		if (it->second.tex) {
+			g_alphaCacheTexels -= (size_t)it->second.tex->width * it->second.tex->height;
+		}
+		it->second = std::move(entry);
+	} else {
+		g_alphaCache.emplace(key, std::move(entry));
+		g_alphaCacheOrder.push_back(key);
+	}
+	const auto &stored = g_alphaCache[key];
+	if (stored.tex) {
+		g_alphaCacheTexels += (size_t)stored.tex->width * stored.tex->height;
+	}
+	while (g_alphaCache.size() > MAX_ALPHA_CACHE_ENTRIES || g_alphaCacheTexels > MAX_ALPHA_CACHE_TEXELS) {
+		if (g_alphaCacheOrder.empty()) {
+			break;
+		}
+		const uint64_t evictKey = g_alphaCacheOrder.front();
+		g_alphaCacheOrder.pop_front();
+		auto evictIt = g_alphaCache.find(evictKey);
+		if (evictIt == g_alphaCache.end() || evictKey == key) {
+			continue;
+		}
+		if (evictIt->second.tex) {
+			g_alphaCacheTexels -= (size_t)evictIt->second.tex->width * evictIt->second.tex->height;
+		}
+		g_alphaCache.erase(evictIt);
+	}
+}
+
 // Returns alphaTexIndex for the current draw (-1 none, -2 discard all).
 static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	if (!hasUV || !gstate.isTextureMapEnabled() || !gstate.isTextureAlphaUsed() ||
@@ -346,14 +431,14 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 		((uint64_t)gstate.getAlphaTestRef() << 40) | ((uint64_t)gstate.getAlphaTestMask() << 48));
 	if (clutRaw) {
 		const u8 *clutBytes = (const u8 *)clutRaw;
-		for (int i = 0; i < 1024; i += 16) {
+		for (int i = 0; i < 1024; i += 64) {
 			uint64_t v;
 			memcpy(&v, clutBytes + i, 8);
 			mix(v);
 		}
 	}
 	for (size_t i = 0; i < frame.alphaTextures.size(); i++) {
-		if (frame.alphaTextures[i].key == key) {
+		if (frame.alphaTextures[i]->key == key) {
 			frame.alphaDraws++;
 			return (int)i;
 		}
@@ -364,7 +449,7 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	}
 	size_t totalTexels = 0;
 	for (const auto &t : frame.alphaTextures) {
-		totalTexels += (size_t)t.width * t.height;
+		totalTexels += (size_t)t->width * t->height;
 	}
 	if (totalTexels + (size_t)w * h > (1u << 20)) {
 		frame.alphaSkipped++;
@@ -379,6 +464,41 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 		frame.alphaSkipped++;
 		return -1;
 	}
+	// Content sample: spread reads over the texture bytes. Cheap
+	// (256 reads) next to decoding w*h texels, and catches in-place
+	// texture updates at the same address.
+	{
+		const size_t sampleBytes = std::min(texSize, rowBytes * (size_t)h);
+		const size_t stride = std::max<size_t>(8, (sampleBytes / 256) & ~(size_t)7);
+		for (size_t off = 0; off + 8 <= sampleBytes; off += stride) {
+			uint64_t v;
+			memcpy(&v, tex + off, 8);
+			mix(v + off);
+		}
+		mix(sampleBytes);
+	}
+	// The frame dedup above used the pre-sample key; re-check with the
+	// full key, then the cross-frame cache.
+	for (size_t i = 0; i < frame.alphaTextures.size(); i++) {
+		if (frame.alphaTextures[i]->key == key) {
+			frame.alphaDraws++;
+			return (int)i;
+		}
+	}
+	auto cacheIt = g_alphaCache.find(key);
+	if (cacheIt != g_alphaCache.end()) {
+		frame.alphaCacheHits++;
+		if (cacheIt->second.result != 0) {
+			if (cacheIt->second.result == -2) {
+				frame.alphaDraws++;
+			}
+			return cacheIt->second.result;
+		}
+		frame.alphaTextures.push_back(cacheIt->second.tex);
+		frame.alphaDraws++;
+		return (int)frame.alphaTextures.size() - 1;
+	}
+	frame.alphaCacheMisses++;
 
 	AdvanceAlphaTexture alphaTex;
 	alphaTex.key = key;
@@ -403,22 +523,31 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 		}
 	}
 	if (!anyDiscard) {
+		AlphaCacheInsert(key, AdvanceAlphaCacheEntry{-1, nullptr});
 		return -1;  // Fully opaque under this test; no discard needed.
 	}
 	if (!anyPass) {
+		AlphaCacheInsert(key, AdvanceAlphaCacheEntry{-2, nullptr});
 		frame.alphaDraws++;
 		return -2;
 	}
-	frame.alphaTextures.push_back(std::move(alphaTex));
+	auto sharedTex = std::make_shared<const AdvanceAlphaTexture>(std::move(alphaTex));
+	AlphaCacheInsert(key, AdvanceAlphaCacheEntry{0, sharedTex});
+	frame.alphaTextures.push_back(sharedTex);
 	frame.alphaDraws++;
 	return (int)frame.alphaTextures.size() - 1;
 }
 
-void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
+static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GEPrimitiveType prim,
 	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise) {
-	if (!g_advanceCaptureEnabled || !dec || vertexCount <= 0) {
+	if (!dec || vertexCount <= 0) {
 		return;
 	}
+	const uint32_t needs = g_advanceNeeds;
+	const bool needNormal = (needs & ADVANCE_NEED_NORMAL) != 0;
+	const bool needMaterial = (needs & ADVANCE_NEED_MATERIAL) != 0;
+	const bool needVColor = (needs & ADVANCE_NEED_VCOLOR) != 0;
+	const bool compact = !needMaterial && !needVColor;
 	AdvanceCaptureFrame &frame = g_advanceCaptureFrame;
 
 	// Classification: only opaque-ish 3D triangles enter the G-buffer.
@@ -467,7 +596,7 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	if (triVerts <= 0) {
 		return;
 	}
-	if (frame.verts.size() + (size_t)triVerts > MAX_CAPTURE_VERTS) {
+	if (frame.vertCount() + (size_t)triVerts > MAX_CAPTURE_VERTS) {
 		frame.overflowed = true;
 		frame.skippedDraws++;
 		return;
@@ -480,12 +609,21 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	GetIndexBounds(inds, vertexCount, vertTypeID, &lowerBound, &upperBound);
 	const int decodeCount = (int)upperBound - (int)lowerBound + 1;
 	const int stride = dec->GetDecVtxFmt().stride;
-	std::vector<u8> decoded((size_t)decodeCount * stride + 64);
+	// Reused scratch: allocating the decode buffer per draw was a
+	// malloc/free pair for every prim in the scene.
+	static thread_local std::vector<u8> decoded;
+	if (decoded.size() < (size_t)decodeCount * stride + 64) {
+		decoded.resize((size_t)decodeCount * stride + 64);
+	}
 	const UVScale uvScale = LoadUVScaleOffset(gstate);
 	dec->DecodeVerts(decoded.data(), (const u8 *)verts + (size_t)lowerBound * dec->VertexSize(), &uvScale, decodeCount);
 	VertexReader reader(decoded.data(), dec->GetDecVtxFmt(), (int)vertTypeID);
 	const bool hasNormal = reader.hasNormal();
 	const bool hasUV = reader.hasUV();
+	// Resolve alpha before emitting so uv is only read when a mask
+	// actually needs it.
+	const int alphaTexIndex = ResolveAlphaTexture(frame, hasUV);
+	const bool needUV = alphaTexIndex != -1;
 
 	// Render with the same matrices the color pass uses. The 3D camera
 	// hacks (field of view, projection aspect ratio, camera offsets)
@@ -587,7 +725,7 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 
 		float viewNormal[3] = {0.0f, 0.0f, 1.0f};
 		bool validNormal = false;
-		if (hasNormal) {
+		if (hasNormal && needNormal) {
 			float nrm[3], worldNrm[3];
 			reader.ReadNrm(nrm);
 			Transform43(worldNrm, nrm, gstate.worldMatrix, 0.0f);
@@ -604,16 +742,16 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 				viewNormal[2] = 1.0f;
 			}
 		}
-		if (!validNormal) {
+		if (!validNormal && needNormal) {
 			frame.noNormalVerts++;
 		}
 
 		float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-		if (hasVertexColor) {
+		if (hasVertexColor && (needMaterial || needVColor)) {
 			reader.ReadColor0(color);
 		}
 		float uv[2] = {0.0f, 0.0f};
-		if (hasUV) {
+		if (hasUV && needUV) {
 			reader.ReadUV(uv);
 		}
 
@@ -645,8 +783,88 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		if (w > 0.0f && ndcX >= -1.0f && ndcX <= 1.0f && ndcY >= -1.0f && ndcY <= 1.0f) {
 			frame.insideVerts++;
 		}
-		frame.verts.push_back(v);
+		if (compact) {
+			AdvanceCaptureVertexCompact cv;
+			memcpy(cv.clip, v.clip, sizeof(cv.clip));
+			memcpy(cv.normal, v.normal, sizeof(cv.normal));
+			cv.uv[0] = v.uv[0];
+			cv.uv[1] = v.uv[1];
+			frame.vertsCompact.push_back(cv);
+		} else {
+			frame.verts.push_back(v);
+		}
 		return validNormal;
+	};
+
+	// Per-draw vertex cache: strips/fans/indexed draws reference the
+	// same source vertex many times (a strip vertex feeds ~3
+	// triangles), and the transform+normal math above is the capture
+	// hot loop. Cache the emitted vertex per source index and copy it
+	// on reuse; insideVerts/noNormalVerts were already counted on the
+	// first emit, so count them again for the copies to keep the
+	// frame statistics comparable.
+	struct CachedEmit {
+		AdvanceCaptureVertex v;
+		float viewPos[3];
+		bool validNormal;
+		bool inside;
+		int stamp;
+	};
+	static thread_local std::vector<CachedEmit> emitCache;
+	static thread_local int emitCacheStamp = 0;
+	if ((int)emitCache.size() < decodeCount) {
+		emitCache.resize(decodeCount);
+	}
+	if (emitCacheStamp > 1000000000) {
+		for (auto &entry : emitCache) {
+			entry.stamp = 0;
+		}
+		emitCacheStamp = 0;
+	}
+	const int curStamp = ++emitCacheStamp;
+	auto emitVertexCached = [&](int srcIndex, float viewPosOut[3]) -> bool {
+		const int clamped = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
+		CachedEmit &cached = emitCache[clamped - lowerBound];
+		if (cached.stamp == curStamp) {
+			viewPosOut[0] = cached.viewPos[0];
+			viewPosOut[1] = cached.viewPos[1];
+			viewPosOut[2] = cached.viewPos[2];
+			if (cached.inside) {
+				frame.insideVerts++;
+			}
+			if (!cached.validNormal && needNormal) {
+				frame.noNormalVerts++;
+			}
+			if (compact) {
+				AdvanceCaptureVertexCompact cv;
+				memcpy(cv.clip, cached.v.clip, sizeof(cv.clip));
+				memcpy(cv.normal, cached.v.normal, sizeof(cv.normal));
+				cv.uv[0] = cached.v.uv[0];
+				cv.uv[1] = cached.v.uv[1];
+				frame.vertsCompact.push_back(cv);
+			} else {
+				frame.verts.push_back(cached.v);
+			}
+			return cached.validNormal;
+		}
+		const size_t beforeInside = (size_t)frame.insideVerts;
+		const bool valid = emitVertex(clamped, viewPosOut);
+		cached.viewPos[0] = viewPosOut[0];
+		cached.viewPos[1] = viewPosOut[1];
+		cached.viewPos[2] = viewPosOut[2];
+		cached.validNormal = valid;
+		cached.inside = (size_t)frame.insideVerts > beforeInside;
+		cached.stamp = curStamp;
+		if (compact) {
+			const AdvanceCaptureVertexCompact &cv = frame.vertsCompact.back();
+			memcpy(cached.v.clip, cv.clip, sizeof(cv.clip));
+			memcpy(cached.v.normal, cv.normal, sizeof(cv.normal));
+			cached.v.uv[0] = cv.uv[0];
+			cached.v.uv[1] = cv.uv[1];
+		} else {
+			cached.v = frame.verts.back();
+		}
+		return valid;
 	};
 
 	// Emit one triangle, filling any missing vertex normals with the
@@ -654,13 +872,13 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	// Smooth entity normals are kept untouched.
 	auto emitTri = [&](int i0, int i1, int i2) {
 		float vp[3][3];
-		const size_t base = frame.verts.size();
+		const size_t base = compact ? frame.vertsCompact.size() : frame.verts.size();
 		const bool valid[3] = {
-			emitVertex(i0, vp[0]),
-			emitVertex(i1, vp[1]),
-			emitVertex(i2, vp[2]),
+			emitVertexCached(i0, vp[0]),
+			emitVertexCached(i1, vp[1]),
+			emitVertexCached(i2, vp[2]),
 		};
-		if (valid[0] && valid[1] && valid[2]) {
+		if (!needNormal || (valid[0] && valid[1] && valid[2])) {
 			return;
 		}
 		const float e1[3] = {vp[1][0] - vp[0][0], vp[1][1] - vp[0][1], vp[1][2] - vp[0][2]};
@@ -692,15 +910,16 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		frame.faceNormalTris++;
 		for (int i = 0; i < 3; i++) {
 			if (!valid[i]) {
-				frame.verts[base + i].normal[0] = n[0];
-				frame.verts[base + i].normal[1] = n[1];
-				frame.verts[base + i].normal[2] = n[2];
+				float *dst = compact ? frame.vertsCompact[base + i].normal : frame.verts[base + i].normal;
+				dst[0] = n[0];
+				dst[1] = n[1];
+				dst[2] = n[2];
 			}
 		}
 	};
 
 	AdvanceCaptureDraw draw;
-	draw.start = (uint32_t)frame.verts.size();
+	draw.start = (uint32_t)(compact ? frame.vertsCompact.size() : frame.verts.size());
 	draw.framebufAddr = gstate.getFrameBufAddress() & 0x3FFFFFFF;
 	draw.scissor[0] = gstate.getScissorX1();
 	draw.scissor[1] = gstate.getScissorY1();
@@ -709,7 +928,7 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	draw.rtWidth = rtWidth;
 	draw.rtHeight = rtHeight;
 	draw.hasNormal = hasNormal;
-	draw.alphaTexIndex = ResolveAlphaTexture(frame, hasUV);
+	draw.alphaTexIndex = alphaTexIndex;
 	draw.alphaClampS = gstate.isTexCoordClampedS();
 	draw.alphaClampT = gstate.isTexCoordClampedT();
 
@@ -736,9 +955,19 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	}
 	(void)clockwise;  // Replay does not cull; depth resolves visibility.
 
-	draw.count = (uint32_t)frame.verts.size() - draw.start;
+	draw.count = (uint32_t)(compact ? frame.vertsCompact.size() : frame.verts.size()) - draw.start;
 	if (draw.count > 0) {
 		frame.draws.push_back(draw);
 		frame.recordedDraws++;
 	}
+}
+
+void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
+	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise) {
+	if (!g_advanceCaptureEnabled) {
+		return;
+	}
+	const uint64_t startTicks = time_now_fast_ticks();
+	AdvanceCaptureRecordPrimImpl(verts, inds, prim, vertexCount, dec, vertTypeID, clockwise);
+	g_advanceCaptureFrame.captureTicks += time_now_fast_ticks() - startTicks;
 }

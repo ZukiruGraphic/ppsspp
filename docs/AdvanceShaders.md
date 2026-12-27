@@ -106,10 +106,18 @@ therefore follow the 3D world, not the display framebuffer.
   albedo is not sampled yet.
 - **Vertex color** (`sampler6`): interpolated vertex color.
 - Capture is capped (262k expanded vertices per frame) and completely
-  inert when no advance shader is in the chain. It costs a second CPU
-  vertex decode plus four replay passes (depth/normal/material/vertex
-  color) at presentation; expect a performance hit while advance
-  shaders are enabled.
+  inert when no advance shader is in the chain. Performance: only the
+  passes the chain actually samples are replayed (detected from
+  `sampler3`..`sampler6` in the fragment source, unioned with
+  `RequiresDepth`/`RequiresNormal`), depth/normal-only chains use a
+  compact 40-byte replay vertex, alpha-test masks are cached across
+  frames (keyed by texture + a content sample) with the mask atlas
+  reused while the set is unchanged, and the G-buffer renders at
+  `AdvanceBufferScale` (Display layout & effects > Advance shaders >
+  Advance buffer scale, default 0.5x of the source framebuffer,
+  0.25-1.0). Lower scale softens buffer edges; alignment is unchanged.
+  The throttled `Advance buffers:` log line reports capture/replay ms,
+  pass count, scale and alpha cache hits.
 - Splines/beziers and immediate-mode prims are not recorded yet.
 
 ### Fallback (phase 2a)

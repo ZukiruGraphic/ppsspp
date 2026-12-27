@@ -415,19 +415,54 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 	}
 
 	advanceBuffersNeeded_ = false;
+	advanceNeeds_ = 0;
+	advanceBufferScale_ = std::max(0.25f, std::min(1.0f, config.fAdvanceBufferScale));
 	for (const auto &info : postShaderInfo_) {
-		if (ShaderNeedsAdvanceBuffers(&info)) {
-			advanceBuffersNeeded_ = true;
-			break;
+		if (!ShaderNeedsAdvanceBuffers(&info)) {
+			continue;
+		}
+		advanceBuffersNeeded_ = true;
+		// Only replay the passes the chain actually samples. Parse the
+		// fragment source for sampler3..6 (word-boundary match);
+		// RequiresDepth/RequiresNormal union in, and a shader that
+		// declares none of them conservatively gets all four.
+		uint32_t needs = 0;
+		const std::string src = ReadShaderSrc(info.fragmentShaderFile);
+		auto usesSampler = [&src](const char *name) {
+			size_t pos = 0;
+			const size_t len = strlen(name);
+			while ((pos = src.find(name, pos)) != std::string::npos) {
+				const bool beforeOk = pos == 0 || !(isalnum((unsigned char)src[pos - 1]) || src[pos - 1] == '_');
+				const size_t after = pos + len;
+				const bool afterOk = after >= src.size() || !(isalnum((unsigned char)src[after]) || src[after] == '_');
+				if (beforeOk && afterOk) {
+					return true;
+				}
+				pos += len;
+			}
+			return false;
+		};
+		if (usesSampler("sampler3")) needs |= ADVANCE_NEED_DEPTH;
+		if (usesSampler("sampler4")) needs |= ADVANCE_NEED_NORMAL;
+		if (usesSampler("sampler5")) needs |= ADVANCE_NEED_MATERIAL;
+		if (usesSampler("sampler6")) needs |= ADVANCE_NEED_VCOLOR;
+		if (info.requiresDepth) needs |= ADVANCE_NEED_DEPTH;
+		if (info.requiresNormal) needs |= ADVANCE_NEED_NORMAL;
+		if (needs == 0) {
+			needs = ADVANCE_NEED_ALL;
+		}
+		advanceNeeds_ |= needs;
+	}
+	if (advanceBuffersNeeded_) {
+		const bool compact = (advanceNeeds_ & (ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR)) == 0;
+		if (!CompileAdvancePipelines() || !CompileAdvanceGBufferPipeline(compact)) {
+			// Keep the chain running; sampler3/4 fall back to the source color.
+			ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
+			advanceBuffersNeeded_ = false;
 		}
 	}
-	if (advanceBuffersNeeded_ && (!CompileAdvancePipelines() || !CompileAdvanceGBufferPipeline())) {
-		// Keep the chain running; sampler3/4 fall back to the source color.
-		ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
-		advanceBuffersNeeded_ = false;
-	}
 	// Phase 2b: record GE 3D draws only while an advance shader needs them.
-	AdvanceCaptureSetEnabled(advanceBuffersNeeded_);
+	AdvanceCaptureSetEnabled(advanceBuffersNeeded_, advanceNeeds_);
 
 	usePostShader_ = true;
 	return true;
@@ -774,11 +809,14 @@ void PresentationCommon::DestroyPostShader() {
 	DoRelease(advanceDepthPipeline_);
 	DoRelease(advanceNormalPipeline_);
 	DoRelease(advanceGBufferPipeline_);
+	DoRelease(advanceGBufferPipelineCompact_);
 	DoRelease(advanceCaptureBuffer_);
 	DoRelease(advanceAlphaAtlas_);
 	advanceAlphaAtlasW_ = 0;
 	advanceAlphaAtlasH_ = 0;
+	advanceAtlasKey_ = 0;
 	advanceCaptureBufferSize_ = 0;
+	advanceAllocatedNeeds_ = 0;
 	advanceBufferWidth_ = 0;
 	advanceBufferHeight_ = 0;
 	advanceBuffersNeeded_ = false;
@@ -786,6 +824,7 @@ void PresentationCommon::DestroyPostShader() {
 	advanceGBufferValid_ = false;
 	advanceReplayLogged_ = false;
 	advanceReplayVerts_.clear();
+	advanceReplayVertsCompact_.clear();
 	AdvanceCaptureSetEnabled(false);
 	postShaderInfo_.clear();
 	postShaderFBOUsage_.clear();
@@ -939,7 +978,9 @@ bool PresentationCommon::ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo)
 }
 
 bool PresentationCommon::CompileAdvancePipelines() {
-	if (advanceDepthPipeline_ && advanceNormalPipeline_) {
+	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
+	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
+	if ((!needDepth || advanceDepthPipeline_) && (!needNormal || advanceNormalPipeline_)) {
 		return true;
 	}
 	UniformBufferDesc postShaderDesc{ sizeof(PostShaderUniforms), {
@@ -971,10 +1012,10 @@ bool PresentationCommon::CompileAdvancePipelines() {
 		return *out != nullptr;
 	};
 
-	if (!advanceDepthPipeline_ && !compile(advanceDepthFragmentShader, &advanceDepthPipeline_)) {
+	if (needDepth && !advanceDepthPipeline_ && !compile(advanceDepthFragmentShader, &advanceDepthPipeline_)) {
 		return false;
 	}
-	if (!advanceNormalPipeline_ && !compile(advanceNormalFragmentShader, &advanceNormalPipeline_)) {
+	if (needNormal && !advanceNormalPipeline_ && !compile(advanceNormalFragmentShader, &advanceNormalPipeline_)) {
 		return false;
 	}
 	return true;
@@ -1004,6 +1045,29 @@ void main() {
 	v_texcoord0 = Normal;
 	v_texcoord1 = Color0;
 	v_texcoord2 = Color1;
+	v_texcoord3 = vec4(TexCoord0, Position.z / max(Position.w, 0.000001), 0.0);
+	gl_Position = vec4(Position.x, Position.y, Position.z * u_setting.y + u_setting.z * Position.w, Position.w);
+}
+)";
+
+// Compact layout (depth/normal only): no Color0/Color1 attributes.
+static const char *advanceGBufferVertexShaderCompact = R"(
+#ifdef GL_ES
+precision highp float;
+precision mediump int;
+#endif
+attribute vec4 Position;
+attribute vec4 Normal;
+attribute vec2 TexCoord0;
+uniform vec4 u_setting;
+varying vec4 v_texcoord0;
+varying vec4 v_texcoord1;
+varying vec4 v_texcoord2;
+varying vec4 v_texcoord3;
+void main() {
+	v_texcoord0 = Normal;
+	v_texcoord1 = vec4(0.0);
+	v_texcoord2 = vec4(0.0);
 	v_texcoord3 = vec4(TexCoord0, Position.z / max(Position.w, 0.000001), 0.0);
 	gl_Position = vec4(Position.x, Position.y, Position.z * u_setting.y + u_setting.z * Position.w, Position.w);
 }
@@ -1043,8 +1107,9 @@ void main() {
 }
 )";
 
-bool PresentationCommon::CompileAdvanceGBufferPipeline() {
-	if (advanceGBufferPipeline_) {
+bool PresentationCommon::CompileAdvanceGBufferPipeline(bool compact) {
+	Draw::Pipeline *&pipelineSlot = compact ? advanceGBufferPipelineCompact_ : advanceGBufferPipeline_;
+	if (pipelineSlot) {
 		return true;
 	}
 	UniformBufferDesc uniformDesc{ sizeof(PostShaderUniforms), {
@@ -1061,7 +1126,8 @@ bool PresentationCommon::CompileAdvanceGBufferPipeline() {
 	} };
 
 	std::string vsError, fsError;
-	Draw::ShaderModule *vs = CompileShaderModule(ShaderStage::Vertex, GLSL_1xx, advanceGBufferVertexShader, &vsError);
+	Draw::ShaderModule *vs = CompileShaderModule(ShaderStage::Vertex, GLSL_1xx,
+		compact ? advanceGBufferVertexShaderCompact : advanceGBufferVertexShader, &vsError);
 	Draw::ShaderModule *fs = CompileShaderModule(ShaderStage::Fragment, GLSL_1xx, advanceGBufferFragmentShader, &fsError);
 	if (!vs || !fs) {
 		ERROR_LOG(Log::FrameBuf, "Advance G-buffer shader failed: %s %s", vsError.c_str(), fsError.c_str());
@@ -1071,7 +1137,14 @@ bool PresentationCommon::CompileAdvanceGBufferPipeline() {
 	}
 
 	using namespace Draw;
-	InputLayoutDesc inputDesc = {
+	InputLayoutDesc inputDesc = compact ? InputLayoutDesc{
+		sizeof(AdvanceCaptureVertexCompact),
+		{
+			{ SEM_POSITION, DataFormat::R32G32B32A32_FLOAT, 0 },
+			{ SEM_NORMAL, DataFormat::R32G32B32A32_FLOAT, 16 },
+			{ SEM_TEXCOORD0, DataFormat::R32G32_FLOAT, 32 },
+		},
+	} : InputLayoutDesc{
 		sizeof(AdvanceCaptureVertex),
 		{
 			{ SEM_POSITION, DataFormat::R32G32B32A32_FLOAT, 0 },
@@ -1086,74 +1159,97 @@ bool PresentationCommon::CompileAdvanceGBufferPipeline() {
 	BlendState *blendOff = draw_->CreateBlendState({ false, 0xF });
 	RasterState *rasterNoCull = draw_->CreateRasterState({});
 	PipelineDesc pipelineDesc{ Primitive::TRIANGLE_LIST, { vs, fs }, inputLayout, depth, blendOff, rasterNoCull, &uniformDesc };
-	advanceGBufferPipeline_ = draw_->CreateGraphicsPipeline(pipelineDesc, "advance_gbuffer");
+	pipelineSlot = draw_->CreateGraphicsPipeline(pipelineDesc, compact ? "advance_gbuffer_compact" : "advance_gbuffer");
 	inputLayout->Release();
 	depth->Release();
 	blendOff->Release();
 	rasterNoCull->Release();
 	vs->Release();
 	fs->Release();
-	return advanceGBufferPipeline_ != nullptr;
+	return pipelineSlot != nullptr;
 }
 
 bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	advanceGBufferValid_ = false;
+	advancePassCount_ = 0;
 	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
-	if (capture.empty() || !CompileAdvanceGBufferPipeline()) {
+	const bool compact = capture.compact();
+	if (capture.empty() || !CompileAdvanceGBufferPipeline(compact)) {
 		return false;
 	}
 	const uint32_t dominantAddr = capture.DominantFramebufAddr();
+	const uint32_t needs = advanceNeeds_ ? advanceNeeds_ : (uint32_t)ADVANCE_NEED_ALL;
 
-	// (Re)allocate the four G-buffer targets, each with its own depth
-	// attachment for occlusion during replay.
-	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ ||
-			!advanceNormalFramebuffer_ || !advanceMaterialFramebuffer_ || !advanceVertexColorFramebuffer_) {
+	// (Re)allocate only the G-buffer targets the chain samples, each
+	// with its own depth attachment for occlusion during replay. A
+	// DepthTest-only chain used to pay for all four full-size passes.
+	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || advanceAllocatedNeeds_ != needs) {
 		DoRelease(advanceDepthFramebuffer_);
 		DoRelease(advanceNormalFramebuffer_);
 		DoRelease(advanceMaterialFramebuffer_);
 		DoRelease(advanceVertexColorFramebuffer_);
-		advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_depth" });
-		advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_normal" });
-		advanceMaterialFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_material" });
-		advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
+		if (needs & ADVANCE_NEED_DEPTH) {
+			advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_depth" });
+		}
+		if (needs & ADVANCE_NEED_NORMAL) {
+			advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_normal" });
+		}
+		if (needs & ADVANCE_NEED_MATERIAL) {
+			advanceMaterialFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_material" });
+		}
+		if (needs & ADVANCE_NEED_VCOLOR) {
+			advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
+		}
 		advanceBufferWidth_ = w;
 		advanceBufferHeight_ = h;
-		if (!advanceDepthFramebuffer_ || !advanceNormalFramebuffer_ || !advanceMaterialFramebuffer_ || !advanceVertexColorFramebuffer_) {
+		advanceAllocatedNeeds_ = needs;
+		if (((needs & ADVANCE_NEED_DEPTH) && !advanceDepthFramebuffer_) ||
+				((needs & ADVANCE_NEED_NORMAL) && !advanceNormalFramebuffer_) ||
+				((needs & ADVANCE_NEED_MATERIAL) && !advanceMaterialFramebuffer_) ||
+				((needs & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_)) {
 			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance G-buffer %dx%d", w, h);
+			advanceAllocatedNeeds_ = 0;
 			return false;
 		}
 	}
 
-	// Upload only the dominant target's vertices, contiguously, so each
-	// pass is a single Draw. This matters on Vulkan: thin3d's Draw copies
-	// the entire bound vertex buffer into the push pool on every call, so
-	// per-draw replay of a multi-MB buffer exhausts GPU memory in a frame.
-	// Per-draw GE scissor is dropped in the process (full-screen scissor);
-	// depth testing still resolves visibility.
 	// Pack this frame's alpha-test masks into one atlas so replay stays
 	// a single Draw per pass. Texel (0,0) is opaque (non-alpha-tested
 	// verts point there), texel (1,0) is transparent (alpha test NEVER).
+	// The packed set is hashed: while the same masks recur (the common
+	// case, thanks to the capture-side mask cache), the atlas texture
+	// is reused instead of repacked and re-uploaded every frame.
 	struct AtlasRect { int x, y; bool placed; };
 	std::vector<AtlasRect> atlasRects(capture.alphaTextures.size(), {0, 0, false});
 	const int atlasW = 1024;
 	int shelfX = 2, shelfY = 0, shelfH = 1;
 	for (size_t i = 0; i < capture.alphaTextures.size(); i++) {
 		const auto &tex = capture.alphaTextures[i];
-		if (tex.width + 2 > atlasW) {
+		if (tex->width + 2 > atlasW) {
 			continue;
 		}
-		if (shelfX + tex.width + 1 > atlasW) {
+		if (shelfX + tex->width + 1 > atlasW) {
 			shelfY += shelfH + 1;
 			shelfX = 0;
 			shelfH = 0;
 		}
 		atlasRects[i] = {shelfX, shelfY, true};
-		shelfX += tex.width + 1;
-		shelfH = std::max(shelfH, tex.height);
+		shelfX += tex->width + 1;
+		shelfH = std::max(shelfH, tex->height);
 	}
 	const int atlasH = std::max(1, shelfY + shelfH);
 	bool needAtlas = capture.alphaDraws > 0;
+	uint64_t atlasKey = 1469598103934665603ull;
 	if (needAtlas) {
+		for (const auto &tex : capture.alphaTextures) {
+			atlasKey ^= tex->key + (uint64_t)tex->width * 1315423911ull + (uint64_t)tex->height;
+			atlasKey *= 1099511628211ull;
+		}
+		atlasKey ^= (uint64_t)atlasH;
+	}
+	const bool atlasReusable = needAtlas && advanceAlphaAtlas_ && atlasKey == advanceAtlasKey_ &&
+		advanceAlphaAtlasW_ == atlasW && advanceAlphaAtlasH_ == atlasH;
+	if (needAtlas && !atlasReusable) {
 		std::vector<uint8_t> atlas((size_t)atlasW * atlasH * 4, 0);
 		auto setTexel = [&](int x, int y, uint8_t a) {
 			uint8_t *p = &atlas[((size_t)y * atlasW + x) * 4];
@@ -1167,9 +1263,12 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 				continue;
 			}
 			const auto &tex = capture.alphaTextures[i];
-			for (int y = 0; y < tex.height; y++) {
-				for (int x = 0; x < tex.width; x++) {
-					setTexel(atlasRects[i].x + x, atlasRects[i].y + y, tex.passMask[(size_t)y * tex.width + x]);
+			for (int y = 0; y < tex->height; y++) {
+				uint8_t *dst = &atlas[((size_t)(atlasRects[i].y + y) * atlasW + atlasRects[i].x) * 4];
+				const uint8_t *src = &tex->passMask[(size_t)y * tex->width];
+				for (int x = 0; x < tex->width; x++) {
+					dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = 255;
+					dst[x * 4 + 3] = src[x];
 				}
 			}
 		}
@@ -1187,12 +1286,15 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
 		advanceAlphaAtlasW_ = atlasW;
 		advanceAlphaAtlasH_ = atlasH;
+		advanceAtlasKey_ = atlasKey;
+		advanceAtlasRebuilds_++;
 		if (!advanceAlphaAtlas_) {
 			// Fall through to the opaque stand-in; alpha discard is
 			// skipped this frame rather than sampling an unbound slot.
 			needAtlas = false;
 			advanceAlphaAtlasW_ = 0;
 			advanceAlphaAtlasH_ = 0;
+			advanceAtlasKey_ = 0;
 		}
 	}
 	if (!needAtlas && (!advanceAlphaAtlas_ || advanceAlphaAtlasW_ != 1 || advanceAlphaAtlasH_ != 1)) {
@@ -1212,83 +1314,116 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
 		advanceAlphaAtlasW_ = 1;
 		advanceAlphaAtlasH_ = 1;
+		advanceAtlasKey_ = 0;
 	}
 	const bool atlasOk = advanceAlphaAtlas_ != nullptr;
 	const float opaqueU = needAtlas && atlasOk ? 0.5f / atlasW : 0.5f;
 	const float opaqueV = needAtlas && atlasOk ? 0.5f / atlasH : 0.5f;
 	const float clearU = needAtlas && atlasOk ? 1.5f / atlasW : 0.5f;
 
-	advanceReplayVerts_.clear();
+	// Upload only the dominant target's vertices, contiguously, so each
+	// pass is a single Draw. This matters on Vulkan: thin3d's Draw copies
+	// the entire bound vertex buffer into the push pool on every call, so
+	// per-draw replay of a multi-MB buffer exhausts GPU memory in a frame.
+	// Per-draw GE scissor is dropped in the process (full-screen scissor);
+	// depth testing still resolves visibility.
+	// Fast path: no alpha atlas and every draw on the dominant target
+	// (the usual case) uploads the capture verts directly, no copy.
+	bool allDominant = true;
 	for (const AdvanceCaptureDraw &draw : capture.draws) {
 		if (draw.framebufAddr != dominantAddr) {
-			continue;
-		}
-		const size_t start = std::min<size_t>(draw.start, capture.verts.size());
-		const size_t count = std::min<size_t>(draw.count, capture.verts.size() - start);
-		const size_t replayStart = advanceReplayVerts_.size();
-		advanceReplayVerts_.insert(advanceReplayVerts_.end(),
-			capture.verts.begin() + start, capture.verts.begin() + start + count);
-		// Remap uv into the alpha atlas (uv is otherwise unused by the
-		// replay). Per-triangle: repeat-wrapped uv that crosses an
-		// integer boundary inside the triangle can't be represented by
-		// per-vertex remapping, so those triangles stay opaque.
-		for (size_t t = replayStart; t + 2 < advanceReplayVerts_.size(); t += 3) {
-			AdvanceCaptureVertex *tri = &advanceReplayVerts_[t];
-			if (!needAtlas || !atlasOk || draw.alphaTexIndex == -1 ||
-					(draw.alphaTexIndex >= 0 && !atlasRects[draw.alphaTexIndex].placed)) {
-				for (int i = 0; i < 3; i++) {
-					tri[i].uv[0] = opaqueU;
-					tri[i].uv[1] = opaqueV;
-				}
-				continue;
-			}
-			if (draw.alphaTexIndex == -2) {
-				for (int i = 0; i < 3; i++) {
-					tri[i].uv[0] = clearU;
-					tri[i].uv[1] = opaqueV;
-				}
-				continue;
-			}
-			const auto &tex = capture.alphaTextures[draw.alphaTexIndex];
-			const AtlasRect &rect = atlasRects[draw.alphaTexIndex];
-			float us[3], vs[3];
-			bool representable = true;
-			for (int i = 0; i < 3; i++) {
-				us[i] = tri[i].uv[0];
-				vs[i] = tri[i].uv[1];
-				if (!draw.alphaClampS) {
-					us[i] -= std::floor(us[i]);
-				}
-				if (!draw.alphaClampT) {
-					vs[i] -= std::floor(vs[i]);
-				}
-			}
-			// After fract, a triangle that originally spanned a wrap
-			// boundary shows up as a near-full-range span; leave it
-			// opaque rather than smearing the mask across it. Clamped
-			// uv is fine at any span (clamped below).
-			if (!draw.alphaClampS && std::max({us[0], us[1], us[2]}) - std::min({us[0], us[1], us[2]}) > 0.9f) {
-				representable = false;
-			}
-			if (!draw.alphaClampT && std::max({vs[0], vs[1], vs[2]}) - std::min({vs[0], vs[1], vs[2]}) > 0.9f) {
-				representable = false;
-			}
-			for (int i = 0; i < 3; i++) {
-				if (!representable) {
-					tri[i].uv[0] = opaqueU;
-					tri[i].uv[1] = opaqueV;
-				} else {
-					const float u = std::max(0.0f, std::min(1.0f, us[i]));
-					const float v = std::max(0.0f, std::min(1.0f, vs[i]));
-					// Inset by half a texel so nearest sampling at the
-					// mask edge doesn't bleed into the neighboring mask.
-					tri[i].uv[0] = (rect.x + 0.5f + u * (tex.width - 1)) / atlasW;
-					tri[i].uv[1] = (rect.y + 0.5f + v * (tex.height - 1)) / atlasH;
-				}
-			}
+			allDominant = false;
+			break;
 		}
 	}
-	if (advanceReplayVerts_.empty() || capture.insideVerts == 0) {
+	const void *uploadData = nullptr;
+	size_t uploadCount = 0;
+	size_t uploadStride = compact ? sizeof(AdvanceCaptureVertexCompact) : sizeof(AdvanceCaptureVertex);
+	auto buildReplay = [&](auto &srcVerts, auto &dstVerts) {
+		dstVerts.clear();
+		for (const AdvanceCaptureDraw &draw : capture.draws) {
+			if (draw.framebufAddr != dominantAddr) {
+				continue;
+			}
+			const size_t start = std::min<size_t>(draw.start, srcVerts.size());
+			const size_t count = std::min<size_t>(draw.count, srcVerts.size() - start);
+			const size_t replayStart = dstVerts.size();
+			dstVerts.insert(dstVerts.end(), srcVerts.begin() + start, srcVerts.begin() + start + count);
+			if (!needAtlas || !atlasOk) {
+				continue;  // 1x1 white atlas: any uv samples opaque.
+			}
+			// Remap uv into the alpha atlas (uv is otherwise unused by
+			// the replay). Per-triangle: repeat-wrapped uv that crosses
+			// an integer boundary inside the triangle can't be
+			// represented by per-vertex remapping, so those triangles
+			// stay opaque.
+			for (size_t t = replayStart; t + 2 < dstVerts.size(); t += 3) {
+				auto *tri = &dstVerts[t];
+				if (draw.alphaTexIndex == -1 ||
+						(draw.alphaTexIndex >= 0 && !atlasRects[draw.alphaTexIndex].placed)) {
+					for (int i = 0; i < 3; i++) {
+						tri[i].uv[0] = opaqueU;
+						tri[i].uv[1] = opaqueV;
+					}
+					continue;
+				}
+				if (draw.alphaTexIndex == -2) {
+					for (int i = 0; i < 3; i++) {
+						tri[i].uv[0] = clearU;
+						tri[i].uv[1] = opaqueV;
+					}
+					continue;
+				}
+				const auto &tex = capture.alphaTextures[draw.alphaTexIndex];
+				const AtlasRect &rect = atlasRects[draw.alphaTexIndex];
+				float us[3], vs[3];
+				for (int i = 0; i < 3; i++) {
+					us[i] = tri[i].uv[0];
+					vs[i] = tri[i].uv[1];
+					if (!draw.alphaClampS) {
+						us[i] -= std::floor(us[i]);
+					}
+					if (!draw.alphaClampT) {
+						vs[i] -= std::floor(vs[i]);
+					}
+				}
+				bool representable = true;
+				if (!draw.alphaClampS && std::max({us[0], us[1], us[2]}) - std::min({us[0], us[1], us[2]}) > 0.9f) {
+					representable = false;
+				}
+				if (!draw.alphaClampT && std::max({vs[0], vs[1], vs[2]}) - std::min({vs[0], vs[1], vs[2]}) > 0.9f) {
+					representable = false;
+				}
+				for (int i = 0; i < 3; i++) {
+					if (!representable) {
+						tri[i].uv[0] = opaqueU;
+						tri[i].uv[1] = opaqueV;
+					} else {
+						const float u = std::max(0.0f, std::min(1.0f, us[i]));
+						const float v = std::max(0.0f, std::min(1.0f, vs[i]));
+						tri[i].uv[0] = (rect.x + 0.5f + u * (tex->width - 1)) / atlasW;
+						tri[i].uv[1] = (rect.y + 0.5f + v * (tex->height - 1)) / atlasH;
+					}
+				}
+			}
+		}
+		uploadData = dstVerts.data();
+		uploadCount = dstVerts.size();
+	};
+	if (!needAtlas && allDominant) {
+		if (compact) {
+			uploadData = capture.vertsCompact.data();
+			uploadCount = capture.vertsCompact.size();
+		} else {
+			uploadData = capture.verts.data();
+			uploadCount = capture.verts.size();
+		}
+	} else if (compact) {
+		buildReplay(capture.vertsCompact, advanceReplayVertsCompact_);
+	} else {
+		buildReplay(capture.verts, advanceReplayVerts_);
+	}
+	if (uploadCount == 0 || capture.insideVerts == 0) {
 		// Recorded geometry that never lands inside the clip volume
 		// would replay as an all-clear buffer, which is worse than the
 		// phase 2a display-depth fallback. Let the caller fall back.
@@ -1297,9 +1432,9 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	if (!advanceReplayLogged_) {
 		advanceReplayLogged_ = true;
 		INFO_LOG(Log::FrameBuf, "Advance G-buffer replay: %zu verts, %d draws, %dx%d",
-			advanceReplayVerts_.size(), capture.recordedDraws, w, h);
+			uploadCount, capture.recordedDraws, w, h);
 	}
-	const size_t bufferSize = advanceReplayVerts_.size() * sizeof(AdvanceCaptureVertex);
+	const size_t bufferSize = uploadCount * uploadStride;
 	// Vulkan Draw pushes the buffer's allocated size, not the used size,
 	// so shrink an oversized retained buffer too.
 	if (!advanceCaptureBuffer_ || advanceCaptureBufferSize_ < bufferSize || advanceCaptureBufferSize_ > bufferSize * 2) {
@@ -1310,7 +1445,7 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 			return false;
 		}
 	}
-	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)advanceReplayVerts_.data(), 0, bufferSize, Draw::UPDATE_DISCARD);
+	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)uploadData, 0, bufferSize, Draw::UPDATE_DISCARD);
 
 	ShaderInfo dummy{};
 	PostShaderUniforms uniforms;
@@ -1325,19 +1460,25 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		float mode;
 		uint32_t clearColor;
 		const char *tag;
+		uint32_t need;
 	};
 	const Pass passes[4] = {
-		{ advanceDepthFramebuffer_, 0.0f, 0xFF00FFFF, "AdvanceGDepth" },
-		{ advanceNormalFramebuffer_, 1.0f, 0xFFFF8080, "AdvanceGNormal" },
-		{ advanceMaterialFramebuffer_, 2.0f, 0x00000000, "AdvanceGMaterial" },
-		{ advanceVertexColorFramebuffer_, 3.0f, 0x00000000, "AdvanceGVColor" },
+		{ advanceDepthFramebuffer_, 0.0f, 0xFF00FFFF, "AdvanceGDepth", ADVANCE_NEED_DEPTH },
+		{ advanceNormalFramebuffer_, 1.0f, 0xFFFF8080, "AdvanceGNormal", ADVANCE_NEED_NORMAL },
+		{ advanceMaterialFramebuffer_, 2.0f, 0x00000000, "AdvanceGMaterial", ADVANCE_NEED_MATERIAL },
+		{ advanceVertexColorFramebuffer_, 3.0f, 0x00000000, "AdvanceGVColor", ADVANCE_NEED_VCOLOR },
 	};
+	Draw::Pipeline *pipeline = compact ? advanceGBufferPipelineCompact_ : advanceGBufferPipeline_;
 	for (const Pass &pass : passes) {
+		if (!(needs & pass.need) || !pass.fbo) {
+			continue;
+		}
+		advancePassCount_++;
 		uniforms.setting[0] = pass.mode;
 		draw_->BindFramebufferAsRenderTarget(pass.fbo,
 			{ Draw::RPAction::CLEAR, Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, pass.clearColor, 1.0f, 0, pass.tag }, pass.tag);
 		draw_->SetViewport(Draw::Viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f});
-		draw_->BindPipeline(advanceGBufferPipeline_);
+		draw_->BindPipeline(pipeline);
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 		if (advanceAlphaAtlas_) {
 			draw_->BindTexture(0, advanceAlphaAtlas_);
@@ -1345,7 +1486,7 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		}
 		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
 		draw_->SetScissorRect(0, 0, w, h);
-		draw_->Draw((int)advanceReplayVerts_.size(), 0);
+		draw_->Draw((int)uploadCount, 0);
 	}
 	draw_->SetScissorRect(0, 0, w, h);
 	advanceGBufferValid_ = true;
@@ -1356,31 +1497,43 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	advanceBuffersValid_ = false;
 	advanceGBufferValid_ = false;
-	if (!advanceBuffersNeeded_ || !advanceDepthPipeline_ || !advanceNormalPipeline_) {
+	if (!advanceBuffersNeeded_) {
 		return;
 	}
-	int w = 0, h = 0;
+	int srcW = 0, srcH = 0;
 	if (srcFramebuffer_) {
-		draw_->GetFramebufferDimensions(srcFramebuffer_, &w, &h);
+		draw_->GetFramebufferDimensions(srcFramebuffer_, &srcW, &srcH);
 	} else {
-		w = renderWidth_;
-		h = renderHeight_;
+		srcW = renderWidth_;
+		srcH = renderHeight_;
 	}
-	if (w <= 0 || h <= 0) {
+	if (srcW <= 0 || srcH <= 0) {
 		return;
 	}
+	// G-buffer at a reduced scale (default 0.5x of the source
+	// framebuffer, so 1x PSP at 2x internal res): replay fill and
+	// post sampling shrink quadratically, edges soften slightly.
+	// UVs are normalized, so alignment/gepeng is unchanged.
+	const int w = std::max(16, (int)lroundf(srcW * advanceBufferScale_));
+	const int h = std::max(16, (int)lroundf(srcH * advanceBufferScale_));
 	// Phase 2b first: G-buffer replayed from captured GE 3D draws.
+	const double replayStart = time_now_d();
 	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
+	advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s",
+		const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
-			capture.verts.size(), capture.insideVerts,
+			capture.vertCount(), capture.insideVerts,
 			capture.cameraHack ? 1 : 0, capture.noNormalVerts, capture.faceNormalTris,
 			capture.alphaDraws, capture.alphaTextures.size(), capture.alphaSkipped,
 			capture.empty() ? 0 : capture.DominantFramebufAddr(),
-			gbufferOk ? "none" : "phase2a-display-depth");
+			gbufferOk ? "none" : "phase2a-display-depth",
+			advanceNeeds_, advancePassCount_, advanceBufferScale_, w, h,
+			captureMs, advanceReplayMs_,
+			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_);
 	}
 	if (gbufferOk) {
 		return;
@@ -1389,14 +1542,28 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 		// Texture source (software rendering / video): no depth attachment.
 		return;
 	}
-	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ || !advanceNormalFramebuffer_) {
+	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
+	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
+	if (!needDepth && !needNormal) {
+		return;  // Material/vcolor only: placeholders bind in BindAdvanceSamplers.
+	}
+	if (!advanceDepthPipeline_ || (needNormal && !advanceNormalPipeline_)) {
+		return;
+	}
+	// The normal pass reads the depth buffer, so depth is allocated
+	// whenever either is needed.
+	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ ||
+			(needNormal && !advanceNormalFramebuffer_)) {
 		DoRelease(advanceDepthFramebuffer_);
 		DoRelease(advanceNormalFramebuffer_);
 		advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_depth" });
-		advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_normal" });
+		if (needNormal) {
+			advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_normal" });
+		}
 		advanceBufferWidth_ = w;
 		advanceBufferHeight_ = h;
-		if (!advanceDepthFramebuffer_ || !advanceNormalFramebuffer_) {
+		advanceAllocatedNeeds_ = 0;  // G-buffer path must re-check its targets.
+		if (!advanceDepthFramebuffer_ || (needNormal && !advanceNormalFramebuffer_)) {
 			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance depth/normal buffers %dx%d", w, h);
 			return;
 		}
@@ -1420,6 +1587,10 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	draw_->BindVertexBuffer(vdata_, vertsOffset);
 	draw_->Draw(4, 0);
 
+	if (!needNormal) {
+		advanceBuffersValid_ = true;
+		return;
+	}
 	// Pass 2: linearized depth -> screen-space normal.
 	draw_->BindFramebufferAsRenderTarget(advanceNormalFramebuffer_, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "AdvanceNormal");
 	draw_->SetViewport(viewport);
@@ -1438,26 +1609,33 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	if (!ShaderNeedsAdvanceBuffers(shaderInfo)) {
 		return;
 	}
-	if (advanceBuffersValid_ && advanceDepthFramebuffer_ && advanceNormalFramebuffer_) {
+	// Bind only the passes that were actually replayed; everything
+	// else gets the source color placeholder so shaders still sample
+	// something defined.
+	if (advanceBuffersValid_ && (advanceNeeds_ & ADVANCE_NEED_DEPTH) && advanceDepthFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 3, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		BindSource(3, false);
+	}
+	if (advanceBuffersValid_ && (advanceNeeds_ & ADVANCE_NEED_NORMAL) && advanceNormalFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceNormalFramebuffer_, 4, Draw::Aspect::COLOR_BIT, 0);
 	} else {
-		// No depth available this frame: fall back to the source color so
-		// shaders still sample something defined.
-		BindSource(3, false);
 		BindSource(4, false);
 	}
-	if (advanceGBufferValid_ && advanceMaterialFramebuffer_ && advanceVertexColorFramebuffer_) {
+	if (advanceGBufferValid_ && (advanceNeeds_ & ADVANCE_NEED_MATERIAL) && advanceMaterialFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceMaterialFramebuffer_, 5, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		BindSource(5, false);
+	}
+	if (advanceGBufferValid_ && (advanceNeeds_ & ADVANCE_NEED_VCOLOR) && advanceVertexColorFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceVertexColorFramebuffer_, 6, Draw::Aspect::COLOR_BIT, 0);
 	} else {
-		// Fallback placeholders: material (sampler5) and vertex
-		// color/light (sampler6) are the original frame color.
-		BindSource(5, false);
 		BindSource(6, false);
 	}
-	draw_->BindSamplerStates(3, 1, &samplerNearest_);
-	draw_->BindSamplerStates(4, 1, &samplerNearest_);
+	// Buffers may be below source resolution; linear filtering keeps
+	// the upscale smooth instead of blocky.
+	draw_->BindSamplerStates(3, 1, &samplerLinear_);
+	draw_->BindSamplerStates(4, 1, &samplerLinear_);
 	draw_->BindSamplerStates(5, 1, &sampler);
 	draw_->BindSamplerStates(6, 1, &sampler);
 }

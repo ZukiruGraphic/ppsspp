@@ -586,6 +586,14 @@ void DisplayLayoutScreen::CreateViews() {
 	// Advance shaders: toggle list + per-shader controls from PSP/SHADERS/ADVANCE.
 	// They run in the same chain as postprocessing shaders (vPostShaderNames).
 	leftColumn->Add(new ItemHeader(gr->T("Advance shaders")));
+	{
+		PopupSliderChoiceFloat *bufferScale = leftColumn->Add(new PopupSliderChoiceFloat(&config.fAdvanceBufferScale, 0.25f, 1.0f, 0.5f, gr->T("Advance buffer scale"), screenManager()));
+		bufferScale->SetHasDropShadow(false);
+		bufferScale->SetLiveUpdate(true);
+		bufferScale->OnChange.Add([](EventParams &e) {
+			NotifyPostChanges();
+		});
+	}
 	ReloadAllPostShaderInfo(screenManager()->getDrawContext());
 	std::vector<ShaderInfo> advanceShaders;
 	for (const auto &info : GetAllPostShaderInfo()) {

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class VertexDecoder;
@@ -30,7 +31,26 @@ struct AdvanceCaptureVertex {
 	float material[4];
 	float vertexColor[4];
 	float uv[2];
-	float pad[2];
+};
+
+// Compact replay vertex used when the enabled advance shaders only need
+// depth and/or normal (the common test-shader case): 40 bytes instead of
+// 72, so capture, upload and the Vulkan push-pool copy all shrink.
+struct AdvanceCaptureVertexCompact {
+	float clip[4];
+	float normal[4];
+	float uv[2];
+};
+
+// Which G-buffer passes the enabled advance shaders actually sample.
+// Determined in PresentationCommon from the fragment sources
+// (sampler3..6) with RequiresDepth/RequiresNormal as fallback.
+enum AdvanceBufferNeeds : uint32_t {
+	ADVANCE_NEED_DEPTH = 1 << 0,     // sampler3
+	ADVANCE_NEED_NORMAL = 1 << 1,    // sampler4
+	ADVANCE_NEED_MATERIAL = 1 << 2,  // sampler5
+	ADVANCE_NEED_VCOLOR = 1 << 3,    // sampler6
+	ADVANCE_NEED_ALL = 0xF,
 };
 
 // Alpha-test mask for one texture, decoded on the CPU at capture time
@@ -63,9 +83,14 @@ struct AdvanceCaptureDraw {
 };
 
 struct AdvanceCaptureFrame {
+	// Full verts when material/vertex-color passes are needed, compact
+	// verts otherwise. Only one of the two is filled per frame.
 	std::vector<AdvanceCaptureVertex> verts;
+	std::vector<AdvanceCaptureVertexCompact> vertsCompact;
 	std::vector<AdvanceCaptureDraw> draws;
-	std::vector<AdvanceAlphaTexture> alphaTextures;
+	// Shared with the cross-frame alpha mask cache; not re-decoded
+	// while the texture content sample is unchanged.
+	std::vector<std::shared_ptr<const AdvanceAlphaTexture>> alphaTextures;
 	float nearZ = 0.0f;
 	float farZ = 0.0f;
 	int recordedDraws = 0;
@@ -78,10 +103,15 @@ struct AdvanceCaptureFrame {
 	int faceNormalTris = 0;
 	int alphaDraws = 0;     // draws with a decoded alpha-test mask
 	int alphaSkipped = 0;   // alpha-tested draws we could not decode a mask for
+	int alphaCacheHits = 0;
+	int alphaCacheMisses = 0;
+	uint64_t captureTicks = 0;  // time_now_fast_ticks spent recording
 	bool cameraHack = false;  // 3D camera hacks changed the render matrices this frame
 	bool overflowed = false;
 
-	bool empty() const { return draws.empty() || verts.empty(); }
+	bool empty() const { return draws.empty() || (verts.empty() && vertsCompact.empty()); }
+	size_t vertCount() const { return verts.size() + vertsCompact.size(); }
+	bool compact() const { return !vertsCompact.empty(); }
 	// Framebuffer address most recorded vertices targeted (the main 3D
 	// render target, as opposed to render-to-texture passes).
 	uint32_t DominantFramebufAddr() const;
@@ -90,8 +120,9 @@ struct AdvanceCaptureFrame {
 
 // Set by PresentationCommon when the post chain needs advance buffers.
 // Recording is completely inert while disabled.
-void AdvanceCaptureSetEnabled(bool enabled);
+void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs = ADVANCE_NEED_ALL);
 bool AdvanceCaptureEnabled();
+uint32_t AdvanceCaptureNeeds();
 
 // Called at presentation BeginFrame: starts a fresh capture.
 void AdvanceCaptureBeginFrame();

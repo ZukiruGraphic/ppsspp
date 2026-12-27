@@ -216,7 +216,7 @@ protected:
 	// GE 3D draws into a G-buffer; phase 2a's display-depth passes are
 	// the fallback when no capture is available.
 	bool CompileAdvancePipelines();
-	bool CompileAdvanceGBufferPipeline();
+	bool CompileAdvanceGBufferPipeline(bool compact);
 	bool PrepareAdvanceGBuffer(int w, int h);
 	void PrepareAdvanceBuffers(int vertsOffset);
 	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);
@@ -257,17 +257,26 @@ protected:
 	Draw::Pipeline *advanceDepthPipeline_ = nullptr;
 	Draw::Pipeline *advanceNormalPipeline_ = nullptr;
 	Draw::Pipeline *advanceGBufferPipeline_ = nullptr;
+	Draw::Pipeline *advanceGBufferPipelineCompact_ = nullptr;
 	Draw::Buffer *advanceCaptureBuffer_ = nullptr;
 	size_t advanceCaptureBufferSize_ = 0;
 	Draw::Texture *advanceAlphaAtlas_ = nullptr;  // alpha-test mask atlas for replay discard
 	int advanceAlphaAtlasW_ = 0;
 	int advanceAlphaAtlasH_ = 0;
+	uint64_t advanceAtlasKey_ = 0;  // hash of the packed mask set; unchanged = reuse texture
+	int advanceAtlasRebuilds_ = 0;
 	bool advanceGBufferValid_ = false;
 	bool advanceReplayLogged_ = false;
 	int advanceLogCounter_ = 0;
 	std::vector<AdvanceCaptureVertex> advanceReplayVerts_;
+	std::vector<AdvanceCaptureVertexCompact> advanceReplayVertsCompact_;
 	int advanceBufferWidth_ = 0;
 	int advanceBufferHeight_ = 0;
+	uint32_t advanceNeeds_ = 0;           // AdvanceBufferNeeds sampled by the chain
+	uint32_t advanceAllocatedNeeds_ = 0;  // passes the current FBOs cover
+	float advanceBufferScale_ = 0.5f;     // G-buffer resolution vs source framebuffer
+	double advanceReplayMs_ = 0.0;
+	int advancePassCount_ = 0;
 	bool advanceBuffersNeeded_ = false;
 	bool advanceBuffersValid_ = false;
 	
