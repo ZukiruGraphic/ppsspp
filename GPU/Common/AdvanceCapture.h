@@ -33,6 +33,19 @@ struct AdvanceCaptureVertex {
 	float pad[2];
 };
 
+// Alpha-test mask for one texture, decoded on the CPU at capture time
+// from PSP memory (level 0). passMask texels are 255 where the GE alpha
+// test passes for that texel's texture alpha, 0 where it discards.
+// Presentation packs these into an atlas and the replay shader discards
+// on it, so alpha-tested foliage cards stop being opaque rectangles in
+// the G-buffer. Keyed/deduped within a frame by texture + test state.
+struct AdvanceAlphaTexture {
+	uint64_t key = 0;
+	int width = 0;
+	int height = 0;
+	std::vector<uint8_t> passMask;
+};
+
 struct AdvanceCaptureDraw {
 	uint32_t start = 0;
 	uint32_t count = 0;
@@ -41,11 +54,18 @@ struct AdvanceCaptureDraw {
 	int rtWidth = 480;
 	int rtHeight = 272;
 	bool hasNormal = false;
+	// Index into AdvanceCaptureFrame::alphaTextures, -1 = no alpha
+	// discard (no texture alpha test, or not decodable), -2 = alpha
+	// test NEVER (discard everything).
+	int alphaTexIndex = -1;
+	bool alphaClampS = false;
+	bool alphaClampT = false;
 };
 
 struct AdvanceCaptureFrame {
 	std::vector<AdvanceCaptureVertex> verts;
 	std::vector<AdvanceCaptureDraw> draws;
+	std::vector<AdvanceAlphaTexture> alphaTextures;
 	float nearZ = 0.0f;
 	float farZ = 0.0f;
 	int recordedDraws = 0;
@@ -56,6 +76,8 @@ struct AdvanceCaptureFrame {
 	int insideVerts = 0;
 	int noNormalVerts = 0;  // verts without a usable vertex normal (face normal filled in)
 	int faceNormalTris = 0;
+	int alphaDraws = 0;     // draws with a decoded alpha-test mask
+	int alphaSkipped = 0;   // alpha-tested draws we could not decode a mask for
 	bool cameraHack = false;  // 3D camera hacks changed the render matrices this frame
 	bool overflowed = false;
 

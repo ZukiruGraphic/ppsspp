@@ -427,6 +427,11 @@ public:
 	TextureApplyResult ApplyTexture(bool doBind);
 	void ApplySampler(const TextureApplyResult &result, bool flatZ, bool pixelMapped);  // Should follow ApplyTexture
 
+	// Advance shaders: raw loaded CLUT (2048 bytes) of the live texture
+	// cache, for CPU alpha-mask decoding at capture time. Null when no
+	// texture cache exists (software rendering).
+	static const u32 *AdvanceCurrentClutRaw();
+
 	void Invalidate(u32 addr, int size, GPUInvalidationType type);
 	void InvalidateAll(GPUInvalidationType type);
 	void ClearNextFrame();

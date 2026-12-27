@@ -775,6 +775,9 @@ void PresentationCommon::DestroyPostShader() {
 	DoRelease(advanceNormalPipeline_);
 	DoRelease(advanceGBufferPipeline_);
 	DoRelease(advanceCaptureBuffer_);
+	DoRelease(advanceAlphaAtlas_);
+	advanceAlphaAtlasW_ = 0;
+	advanceAlphaAtlasH_ = 0;
 	advanceCaptureBufferSize_ = 0;
 	advanceBufferWidth_ = 0;
 	advanceBufferHeight_ = 0;
@@ -1011,12 +1014,19 @@ static const char *advanceGBufferFragmentShader = R"(
 precision highp float;
 precision mediump int;
 #endif
+uniform sampler2D sampler0;
 uniform vec4 u_setting;
 varying vec4 v_texcoord0;
 varying vec4 v_texcoord1;
 varying vec4 v_texcoord2;
 varying vec4 v_texcoord3;
 void main() {
+	// Alpha-test mask atlas (see AdvanceCapture): uv was remapped into
+	// the atlas at upload; non-alpha-tested verts point at an opaque
+	// texel, so this discard only cuts alpha-tested geometry.
+	if (texture2D(sampler0, v_texcoord3.xy).a < 0.5) {
+		discard;
+	}
 	if (u_setting.x < 0.5) {
 		// Depth: .r linear view depth, .g raw depth.
 		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, 0.0, 1.0);
@@ -1120,6 +1130,94 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	// per-draw replay of a multi-MB buffer exhausts GPU memory in a frame.
 	// Per-draw GE scissor is dropped in the process (full-screen scissor);
 	// depth testing still resolves visibility.
+	// Pack this frame's alpha-test masks into one atlas so replay stays
+	// a single Draw per pass. Texel (0,0) is opaque (non-alpha-tested
+	// verts point there), texel (1,0) is transparent (alpha test NEVER).
+	struct AtlasRect { int x, y; bool placed; };
+	std::vector<AtlasRect> atlasRects(capture.alphaTextures.size(), {0, 0, false});
+	const int atlasW = 1024;
+	int shelfX = 2, shelfY = 0, shelfH = 1;
+	for (size_t i = 0; i < capture.alphaTextures.size(); i++) {
+		const auto &tex = capture.alphaTextures[i];
+		if (tex.width + 2 > atlasW) {
+			continue;
+		}
+		if (shelfX + tex.width + 1 > atlasW) {
+			shelfY += shelfH + 1;
+			shelfX = 0;
+			shelfH = 0;
+		}
+		atlasRects[i] = {shelfX, shelfY, true};
+		shelfX += tex.width + 1;
+		shelfH = std::max(shelfH, tex.height);
+	}
+	const int atlasH = std::max(1, shelfY + shelfH);
+	bool needAtlas = capture.alphaDraws > 0;
+	if (needAtlas) {
+		std::vector<uint8_t> atlas((size_t)atlasW * atlasH * 4, 0);
+		auto setTexel = [&](int x, int y, uint8_t a) {
+			uint8_t *p = &atlas[((size_t)y * atlasW + x) * 4];
+			p[0] = p[1] = p[2] = 255;
+			p[3] = a;
+		};
+		setTexel(0, 0, 255);
+		// (1,0) stays transparent.
+		for (size_t i = 0; i < capture.alphaTextures.size(); i++) {
+			if (!atlasRects[i].placed) {
+				continue;
+			}
+			const auto &tex = capture.alphaTextures[i];
+			for (int y = 0; y < tex.height; y++) {
+				for (int x = 0; x < tex.width; x++) {
+					setTexel(atlasRects[i].x + x, atlasRects[i].y + y, tex.passMask[(size_t)y * tex.width + x]);
+				}
+			}
+		}
+		DoRelease(advanceAlphaAtlas_);
+		Draw::TextureDesc desc{};
+		desc.type = Draw::TextureType::LINEAR2D;
+		desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+		desc.width = atlasW;
+		desc.height = atlasH;
+		desc.depth = 1;
+		desc.mipLevels = 1;
+		desc.generateMips = false;
+		desc.tag = "advance_alpha_atlas";
+		desc.initData.push_back(atlas.data());
+		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
+		advanceAlphaAtlasW_ = atlasW;
+		advanceAlphaAtlasH_ = atlasH;
+		if (!advanceAlphaAtlas_) {
+			// Fall through to the opaque stand-in; alpha discard is
+			// skipped this frame rather than sampling an unbound slot.
+			needAtlas = false;
+			advanceAlphaAtlasW_ = 0;
+			advanceAlphaAtlasH_ = 0;
+		}
+	}
+	if (!needAtlas && (!advanceAlphaAtlas_ || advanceAlphaAtlasW_ != 1 || advanceAlphaAtlasH_ != 1)) {
+		// 1x1 opaque stand-in so the replay shader always has sampler0.
+		static const uint8_t white[4] = {255, 255, 255, 255};
+		DoRelease(advanceAlphaAtlas_);
+		Draw::TextureDesc desc{};
+		desc.type = Draw::TextureType::LINEAR2D;
+		desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+		desc.width = 1;
+		desc.height = 1;
+		desc.depth = 1;
+		desc.mipLevels = 1;
+		desc.generateMips = false;
+		desc.tag = "advance_alpha_white";
+		desc.initData.push_back(white);
+		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
+		advanceAlphaAtlasW_ = 1;
+		advanceAlphaAtlasH_ = 1;
+	}
+	const bool atlasOk = advanceAlphaAtlas_ != nullptr;
+	const float opaqueU = needAtlas && atlasOk ? 0.5f / atlasW : 0.5f;
+	const float opaqueV = needAtlas && atlasOk ? 0.5f / atlasH : 0.5f;
+	const float clearU = needAtlas && atlasOk ? 1.5f / atlasW : 0.5f;
+
 	advanceReplayVerts_.clear();
 	for (const AdvanceCaptureDraw &draw : capture.draws) {
 		if (draw.framebufAddr != dominantAddr) {
@@ -1127,8 +1225,68 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		}
 		const size_t start = std::min<size_t>(draw.start, capture.verts.size());
 		const size_t count = std::min<size_t>(draw.count, capture.verts.size() - start);
+		const size_t replayStart = advanceReplayVerts_.size();
 		advanceReplayVerts_.insert(advanceReplayVerts_.end(),
 			capture.verts.begin() + start, capture.verts.begin() + start + count);
+		// Remap uv into the alpha atlas (uv is otherwise unused by the
+		// replay). Per-triangle: repeat-wrapped uv that crosses an
+		// integer boundary inside the triangle can't be represented by
+		// per-vertex remapping, so those triangles stay opaque.
+		for (size_t t = replayStart; t + 2 < advanceReplayVerts_.size(); t += 3) {
+			AdvanceCaptureVertex *tri = &advanceReplayVerts_[t];
+			if (!needAtlas || !atlasOk || draw.alphaTexIndex == -1 ||
+					(draw.alphaTexIndex >= 0 && !atlasRects[draw.alphaTexIndex].placed)) {
+				for (int i = 0; i < 3; i++) {
+					tri[i].uv[0] = opaqueU;
+					tri[i].uv[1] = opaqueV;
+				}
+				continue;
+			}
+			if (draw.alphaTexIndex == -2) {
+				for (int i = 0; i < 3; i++) {
+					tri[i].uv[0] = clearU;
+					tri[i].uv[1] = opaqueV;
+				}
+				continue;
+			}
+			const auto &tex = capture.alphaTextures[draw.alphaTexIndex];
+			const AtlasRect &rect = atlasRects[draw.alphaTexIndex];
+			float us[3], vs[3];
+			bool representable = true;
+			for (int i = 0; i < 3; i++) {
+				us[i] = tri[i].uv[0];
+				vs[i] = tri[i].uv[1];
+				if (!draw.alphaClampS) {
+					us[i] -= std::floor(us[i]);
+				}
+				if (!draw.alphaClampT) {
+					vs[i] -= std::floor(vs[i]);
+				}
+			}
+			// After fract, a triangle that originally spanned a wrap
+			// boundary shows up as a near-full-range span; leave it
+			// opaque rather than smearing the mask across it. Clamped
+			// uv is fine at any span (clamped below).
+			if (!draw.alphaClampS && std::max({us[0], us[1], us[2]}) - std::min({us[0], us[1], us[2]}) > 0.9f) {
+				representable = false;
+			}
+			if (!draw.alphaClampT && std::max({vs[0], vs[1], vs[2]}) - std::min({vs[0], vs[1], vs[2]}) > 0.9f) {
+				representable = false;
+			}
+			for (int i = 0; i < 3; i++) {
+				if (!representable) {
+					tri[i].uv[0] = opaqueU;
+					tri[i].uv[1] = opaqueV;
+				} else {
+					const float u = std::max(0.0f, std::min(1.0f, us[i]));
+					const float v = std::max(0.0f, std::min(1.0f, vs[i]));
+					// Inset by half a texel so nearest sampling at the
+					// mask edge doesn't bleed into the neighboring mask.
+					tri[i].uv[0] = (rect.x + 0.5f + u * (tex.width - 1)) / atlasW;
+					tri[i].uv[1] = (rect.y + 0.5f + v * (tex.height - 1)) / atlasH;
+				}
+			}
+		}
 	}
 	if (advanceReplayVerts_.empty() || capture.insideVerts == 0) {
 		// Recorded geometry that never lands inside the clip volume
@@ -1181,6 +1339,10 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		draw_->SetViewport(Draw::Viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f});
 		draw_->BindPipeline(advanceGBufferPipeline_);
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+		if (advanceAlphaAtlas_) {
+			draw_->BindTexture(0, advanceAlphaAtlas_);
+			draw_->BindSamplerStates(0, 1, &samplerNearest_);
+		}
 		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
 		draw_->SetScissorRect(0, 0, w, h);
 		draw_->Draw((int)advanceReplayVerts_.size(), 0);
@@ -1211,11 +1373,12 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d dominant=%08x fallback=%s",
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
 			capture.verts.size(), capture.insideVerts,
 			capture.cameraHack ? 1 : 0, capture.noNormalVerts, capture.faceNormalTris,
+			capture.alphaDraws, capture.alphaTextures.size(), capture.alphaSkipped,
 			capture.empty() ? 0 : capture.DominantFramebufAddr(),
 			gbufferOk ? "none" : "phase2a-display-depth");
 	}

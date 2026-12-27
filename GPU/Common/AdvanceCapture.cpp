@@ -9,10 +9,13 @@
 #include <cstring>
 
 #include "Common/Log.h"
+#include "Core/MemMap.h"
 #include "GPU/ge_constants.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUStateSIMDUtil.h"
 #include "GPU/Common/AdvanceCapture.h"
+#include "GPU/Common/TextureCacheCommon.h"
+#include "GPU/Common/TextureDecoder.h"
 #include "GPU/Common/VertexDecoderCommon.h"
 #include "GPU/Common/VertexReader.h"
 
@@ -136,6 +139,279 @@ static uint32_t ReadIndex(const void *inds, int indexType, int i) {
 	default:
 		return (uint32_t)i;
 	}
+}
+
+// --- Alpha-test mask decoding -------------------------------------------
+// The replay has no access to the game's GPU textures (they live in the
+// texture cache with backend-specific handles and lifetimes), so the
+// alpha plane is decoded on the CPU from PSP memory at capture time and
+// baked into a pass/discard mask per texture. Only level 0 is decoded;
+// mip selection is ignored (alpha-tested foliage is usually magnified
+// or near 1:1, and a level-0 mask is still far closer than opaque).
+// The mask tests texture alpha alone, i.e. primary (vertex/material)
+// alpha is assumed 1, which holds for the common test-against-zero
+// foliage case.
+
+static int AlphaFrom16(GEPaletteFormat fmt, u16 c) {
+	switch (fmt) {
+	case GE_CMODE_16BIT_BGR5650: return 255;
+	case GE_CMODE_16BIT_ABGR5551: return (c & 0x8000) ? 255 : 0;
+	case GE_CMODE_16BIT_ABGR4444: return ((c >> 12) & 0xF) * 17;
+	default: return 255;
+	}
+}
+
+static bool AlphaTestPasses(int alpha, GEComparison func, int ref, int mask) {
+	const int a = alpha & mask;
+	const int r = ref & mask;
+	switch (func) {
+	case GE_COMP_NEVER: return false;
+	case GE_COMP_ALWAYS: return true;
+	case GE_COMP_EQUAL: return a == r;
+	case GE_COMP_NOTEQUAL: return a != r;
+	case GE_COMP_LESS: return a < r;
+	case GE_COMP_LEQUAL: return a <= r;
+	case GE_COMP_GREATER: return a > r;
+	case GE_COMP_GEQUAL: return a >= r;
+	default: return true;
+	}
+}
+
+// Byte offset of texel (x, y)'s first byte, honoring GE swizzle
+// (16-byte by 8-row blocks). bitsPerPixel may be 4 (CLUT4/DXT1).
+static size_t TexelByteOffset(int x, int y, int bufw, int bitsPerPixel, bool swizzled) {
+	const int rowBytes = bufw * bitsPerPixel / 8;
+	const int byteX = x * bitsPerPixel / 8;
+	if (!swizzled) {
+		return (size_t)y * rowBytes + byteX;
+	}
+	const int blockX = byteX / 16;
+	const int blockY = y / 8;
+	return (size_t)blockY * rowBytes * 8 + (size_t)blockX * 128 + (y % 8) * 16 + (byteX % 16);
+}
+
+static int DecodeTexelAlpha(const u8 *tex, int x, int y, int bufw, GETextureFormat format,
+		bool swizzled, const u32 *clutRaw) {
+	static const int bitsPerPixel[11] = {16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8};
+	const int bpp = bitsPerPixel[format];
+	switch (format) {
+	case GE_TFMT_5650:
+		return 255;
+	case GE_TFMT_5551:
+	case GE_TFMT_4444: {
+		const u16 c = *(const u16_le *)(tex + TexelByteOffset(x, y, bufw, bpp, swizzled));
+		return AlphaFrom16(format == GE_TFMT_5551 ? GE_CMODE_16BIT_ABGR5551 : GE_CMODE_16BIT_ABGR4444, c);
+	}
+	case GE_TFMT_8888:
+		return tex[TexelByteOffset(x, y, bufw, bpp, swizzled) + 3];
+	case GE_TFMT_CLUT4:
+	case GE_TFMT_CLUT8:
+	case GE_TFMT_CLUT16:
+	case GE_TFMT_CLUT32: {
+		if (!clutRaw) {
+			return -1;
+		}
+		u32 index;
+		if (format == GE_TFMT_CLUT4) {
+			const u8 b = tex[TexelByteOffset(x, y, bufw, bpp, swizzled)];
+			index = (x & 1) ? (b >> 4) : (b & 0xF);
+		} else if (format == GE_TFMT_CLUT8) {
+			index = tex[TexelByteOffset(x, y, bufw, bpp, swizzled)];
+		} else if (format == GE_TFMT_CLUT16) {
+			index = *(const u16_le *)(tex + TexelByteOffset(x, y, bufw, bpp, swizzled));
+		} else {
+			index = *(const u32_le *)(tex + TexelByteOffset(x, y, bufw, bpp, swizzled));
+		}
+		index = gstate.transformClutIndex(index);
+		const GEPaletteFormat palFmt = gstate.getClutPaletteFormat();
+		if (palFmt == GE_CMODE_32BIT_ABGR8888) {
+			if (index >= 512) {
+				return -1;
+			}
+			return (clutRaw[index] >> 24) & 0xFF;
+		}
+		if (index >= 1024) {
+			return -1;
+		}
+		return AlphaFrom16(palFmt, ((const u16 *)clutRaw)[index]);
+	}
+	case GE_TFMT_DXT1:
+	case GE_TFMT_DXT3:
+	case GE_TFMT_DXT5: {
+		// Blocks are 4x4 texels; bufw is in texels.
+		const int blockBytes = format == GE_TFMT_DXT1 ? 8 : 16;
+		const int blocksPerRow = std::max(1, bufw / 4);
+		// Swizzle operates on the byte stream in 16-byte by 8-row
+		// blocks; a DXT block row is one byte row of
+		// blocksPerRow * blockBytes.
+		const int rowBytes = blocksPerRow * blockBytes;
+		const int byteX = (x / 4) * blockBytes;
+		const int byteY = y / 4;
+		size_t blockOff;
+		if (swizzled && rowBytes >= 16) {
+			blockOff = (size_t)(byteY / 8) * rowBytes * 8 + (size_t)(byteX / 16) * 128 +
+				(byteY % 8) * 16 + (byteX % 16);
+		} else {
+			blockOff = (size_t)byteY * rowBytes + byteX;
+		}
+		const u8 *block = tex + blockOff;
+		const int tx = x % 4;
+		const int ty = y % 4;
+		if (format == GE_TFMT_DXT3) {
+			const u8 b = block[ty * 2 + tx / 2];
+			return ((tx & 1) ? (b >> 4) : (b & 0xF)) * 17;
+		}
+		if (format == GE_TFMT_DXT5) {
+			const int a0 = block[0];
+			const int a1 = block[1];
+			int table[8];
+			table[0] = a0;
+			table[1] = a1;
+			if (a0 > a1) {
+				for (int i = 1; i <= 6; i++) {
+					table[1 + i] = (a0 * (7 - i) + a1 * i) / 7;
+				}
+			} else {
+				for (int i = 1; i <= 4; i++) {
+					table[1 + i] = (a0 * (5 - i) + a1 * i) / 5;
+				}
+				table[6] = 0;
+				table[7] = 255;
+			}
+			const int bitPos = (ty * 4 + tx) * 3;
+			uint64_t bits = 0;
+			for (int i = 0; i < 6; i++) {
+				bits |= (uint64_t)block[2 + i] << (i * 8);
+			}
+			const int idx = (int)((bits >> bitPos) & 7);
+			return table[idx];
+		}
+		// DXT1: 1-bit alpha when color0 <= color1 and index == 3.
+		const u16 c0 = *(const u16_le *)block;
+		const u16 c1 = *(const u16_le *)(block + 2);
+		const int idx = (block[4 + ty] >> (tx * 2)) & 3;
+		return (c0 <= c1 && idx == 3) ? 0 : 255;
+	}
+	default:
+		return -1;
+	}
+}
+
+// Returns alphaTexIndex for the current draw (-1 none, -2 discard all).
+static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
+	if (!hasUV || !gstate.isTextureMapEnabled() || !gstate.isTextureAlphaUsed() ||
+			!gstate.isAlphaTestEnabled()) {
+		return -1;
+	}
+	const GEComparison func = gstate.getAlphaTestFunction();
+	if (func == GE_COMP_ALWAYS) {
+		return -1;
+	}
+	if (func == GE_COMP_NEVER) {
+		frame.alphaDraws++;
+		return -2;
+	}
+	// DECAL keeps primary alpha; texture alpha never reaches the test.
+	if (gstate.getTextureFunction() == GE_TEXFUNC_DECAL) {
+		return -1;
+	}
+	const GETextureFormat format = gstate.getTextureFormat();
+	if (format > GE_TFMT_DXT5 || format == GE_TFMT_5650) {
+		return -1;  // No alpha channel to filter by.
+	}
+	const u32 texaddr = gstate.getTextureAddress(0);
+	const int w = gstate.getTextureWidth(0);
+	const int h = gstate.getTextureHeight(0);
+	const int bufw = (int)GetTextureBufw(0, texaddr, format);
+	const bool swizzled = gstate.isTextureSwizzled();
+	if (!Memory::IsValidTextureAddress(texaddr) || w <= 0 || h <= 0 || w > 512 || h > 512 || bufw <= 0) {
+		frame.alphaSkipped++;
+		return -1;
+	}
+	const u32 *clutRaw = gstate.isTextureFormatIndexed() ? TextureCacheCommon::AdvanceCurrentClutRaw() : nullptr;
+	if (gstate.isTextureFormatIndexed() && !clutRaw) {
+		frame.alphaSkipped++;
+		return -1;
+	}
+
+	// Dedupe within the frame by texture + CLUT + test state.
+	uint64_t key = 1469598103934665603ull;
+	auto mix = [&](uint64_t v) {
+		key ^= v;
+		key *= 1099511628211ull;
+	};
+	mix(texaddr);
+	mix((uint64_t)format | ((uint64_t)w << 8) | ((uint64_t)h << 24) | ((uint64_t)bufw << 40) | (swizzled ? (1ull << 63) : 0));
+	mix((uint64_t)gstate.clutformat | ((uint64_t)(uint32_t)func << 32) |
+		((uint64_t)gstate.getAlphaTestRef() << 40) | ((uint64_t)gstate.getAlphaTestMask() << 48));
+	if (clutRaw) {
+		const u8 *clutBytes = (const u8 *)clutRaw;
+		for (int i = 0; i < 1024; i += 16) {
+			uint64_t v;
+			memcpy(&v, clutBytes + i, 8);
+			mix(v);
+		}
+	}
+	for (size_t i = 0; i < frame.alphaTextures.size(); i++) {
+		if (frame.alphaTextures[i].key == key) {
+			frame.alphaDraws++;
+			return (int)i;
+		}
+	}
+	if (frame.alphaTextures.size() >= 64) {
+		frame.alphaSkipped++;
+		return -1;
+	}
+	size_t totalTexels = 0;
+	for (const auto &t : frame.alphaTextures) {
+		totalTexels += (size_t)t.width * t.height;
+	}
+	if (totalTexels + (size_t)w * h > (1u << 20)) {
+		frame.alphaSkipped++;
+		return -1;
+	}
+
+	static const int bitsPerPixel[11] = {16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8};
+	const size_t rowBytes = (size_t)bufw * bitsPerPixel[format] / 8;
+	const size_t texSize = rowBytes * ((h + 7) & ~7) + 128;
+	const u8 *tex = Memory::GetPointerRangeOrException(texaddr, (u32)texSize);
+	if (!tex) {
+		frame.alphaSkipped++;
+		return -1;
+	}
+
+	AdvanceAlphaTexture alphaTex;
+	alphaTex.key = key;
+	alphaTex.width = w;
+	alphaTex.height = h;
+	alphaTex.passMask.resize((size_t)w * h);
+	const int ref = gstate.getAlphaTestRef();
+	const int mask = gstate.getAlphaTestMask();
+	bool anyDiscard = false;
+	bool anyPass = false;
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			const int a = DecodeTexelAlpha(tex, x, y, bufw, format, swizzled, clutRaw);
+			if (a < 0) {
+				frame.alphaSkipped++;
+				return -1;
+			}
+			const bool pass = AlphaTestPasses(a, func, ref, mask);
+			alphaTex.passMask[(size_t)y * w + x] = pass ? 255 : 0;
+			anyDiscard = anyDiscard || !pass;
+			anyPass = anyPass || pass;
+		}
+	}
+	if (!anyDiscard) {
+		return -1;  // Fully opaque under this test; no discard needed.
+	}
+	if (!anyPass) {
+		frame.alphaDraws++;
+		return -2;
+	}
+	frame.alphaTextures.push_back(std::move(alphaTex));
+	frame.alphaDraws++;
+	return (int)frame.alphaTextures.size() - 1;
 }
 
 void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
@@ -433,6 +709,9 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	draw.rtWidth = rtWidth;
 	draw.rtHeight = rtHeight;
 	draw.hasNormal = hasNormal;
+	draw.alphaTexIndex = ResolveAlphaTexture(frame, hasUV);
+	draw.alphaClampS = gstate.isTexCoordClampedS();
+	draw.alphaClampT = gstate.isTexCoordClampedT();
 
 	auto srcIndex = [&](int i) {
 		return (int)ReadIndex(inds, indexType, i);

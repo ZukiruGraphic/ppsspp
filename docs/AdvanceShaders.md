@@ -89,15 +89,23 @@ therefore follow the 3D world, not the display framebuffer.
   draws targeting the dominant framebuffer of the frame are replayed, so
   render-to-texture passes don't pollute the buffer.
 - **Normal** (`sampler4`): the GE vertex normal transformed by
-  world then view (view-space, encoded rgb). Games whose meshes have no
-  normals record a facing normal (0.5, 0.5, 1.0); there is no
-  screen-space reconstruction in the capture path.
+  world then view (view-space, encoded rgb). Meshes without vertex
+  normals (most world geometry in baked-lighting games) get the
+  geometric face normal, oriented toward the camera.
+- **Alpha test**: draws with a GE alpha test on texture alpha get a
+  CPU-decoded pass/discard mask of the texture's level-0 alpha plane
+  (all GE formats incl. CLUT via the loaded palette and DXT1/3/5,
+  swizzle honored), packed into an atlas the replay shader discards
+  on, so alpha-tested foliage no longer writes opaque rectangles.
+  Limits: mip level is ignored, primary (vertex/material) alpha is
+  assumed 1, DECAL texfunc is skipped (texture alpha doesn't reach
+  the test there), repeat-wrapped triangles crossing a wrap boundary
+  stay opaque, and at most 64 masks / 1M texels per frame are decoded.
 - **Material** (`sampler5`): GE material diffuse (or vertex color when
   materialupdate selects it) in rgb, specular luminance in a. Texture
-  albedo is not sampled yet; uv is recorded for that future pass, so
-  alpha-tested foliage still writes full quads.
+  albedo is not sampled yet.
 - **Vertex color** (`sampler6`): interpolated vertex color.
-- Capture is capped (600k expanded vertices per frame) and completely
+- Capture is capped (262k expanded vertices per frame) and completely
   inert when no advance shader is in the chain. It costs a second CPU
   vertex decode plus four replay passes (depth/normal/material/vertex
   color) at presentation; expect a performance hit while advance

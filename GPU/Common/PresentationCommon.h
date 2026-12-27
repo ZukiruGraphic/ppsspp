@@ -259,6 +259,9 @@ protected:
 	Draw::Pipeline *advanceGBufferPipeline_ = nullptr;
 	Draw::Buffer *advanceCaptureBuffer_ = nullptr;
 	size_t advanceCaptureBufferSize_ = 0;
+	Draw::Texture *advanceAlphaAtlas_ = nullptr;  // alpha-test mask atlas for replay discard
+	int advanceAlphaAtlasW_ = 0;
+	int advanceAlphaAtlasH_ = 0;
 	bool advanceGBufferValid_ = false;
 	bool advanceReplayLogged_ = false;
 	int advanceLogCounter_ = 0;
