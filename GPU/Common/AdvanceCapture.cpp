@@ -154,20 +154,29 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	const bool isTrianglePrim = prim == GE_PRIM_TRIANGLES || prim == GE_PRIM_TRIANGLE_STRIP || prim == GE_PRIM_TRIANGLE_FAN;
 	if (!isTrianglePrim || gstate.isModeThrough() || gstate.isModeClear()) {
 		frame.skippedDraws++;
+		frame.skippedThroughOrClear++;
 		return;
 	}
 	if (!gstate.isDepthTestEnabled() && !gstate.isDepthWriteEnabled()) {
 		frame.skippedDraws++;
+		frame.skippedNoDepth++;
 		return;
 	}
 	const bool hasVertexColor = (vertTypeID & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 	if (gstate.isAlphaBlendEnabled()) {
 		const bool identityBlend = gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getFixA() == 0xFFFFFF &&
 			gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() == 0;
-		const bool alphaCanBlend = gstate.getMaterialAmbientA() < 255 || hasVertexColor ||
-			(gstate.isTextureMapEnabled() && gstate.isTextureAlphaUsed());
-		if (!identityBlend && alphaCanBlend) {
+		// Many games leave standard alpha blending enabled for opaque
+		// geometry (vertex colors present, texture alpha used) and rely
+		// on alpha == 1. Skipping those empties the G-buffer. Transparent
+		// draws normally disable depth writes, so only skip blended
+		// draws that don't write depth, or whose material alpha is
+		// explicitly below full and actually feeds the output alpha.
+		const bool materialAlphaBlends = gstate.getMaterialAmbientA() < 255 &&
+			(!hasVertexColor || (gstate.getMaterialUpdate() & 1));
+		if (!identityBlend && (!gstate.isDepthWriteEnabled() || materialAlphaBlends)) {
 			frame.skippedDraws++;
+			frame.skippedBlended++;
 			return;
 		}
 	}
@@ -254,9 +263,14 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 
 		// GE viewport transform into PSP pixel coords, then to NDC in the
 		// same orientation phase 2a's buffers used (uv v grows with
-		// screen y), so sampler3/4 line up with sampler1.
-		const float screenX = clip[0] * recipW * vpScaleX + vpCenterX;
-		const float screenY = clip[1] * recipW * vpScaleY + vpCenterY;
+		// screen y), so sampler3/4 line up with sampler1. The viewport
+		// center lives in the 4096x4096 GE coordinate space, so the
+		// raster offset (~2048) must come off first, exactly like
+		// VertexShaderGenerator does (outPos.xy -= u_rasterOffset).
+		// Without this every vertex lands at NDC ~8 and is clipped,
+		// leaving an all-clear G-buffer.
+		const float screenX = clip[0] * recipW * vpScaleX + vpCenterX - gstate.getOffsetX();
+		const float screenY = clip[1] * recipW * vpScaleY + vpCenterY - gstate.getOffsetY();
 		const float ndcX = ((screenX + rtOffsetX) / (float)rtWidth) * 2.0f - 1.0f;
 		const float ndcY = ((screenY + rtOffsetY) / (float)rtHeight) * 2.0f - 1.0f;
 		const float rawDepth = Clamp01(clip[2] * recipW * 0.5f + 0.5f);
@@ -325,6 +339,9 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		v.vertexColor[3] = color[3];
 		v.uv[0] = uv[0];
 		v.uv[1] = uv[1];
+		if (w > 0.0f && ndcX >= -1.0f && ndcX <= 1.0f && ndcY >= -1.0f && ndcY <= 1.0f) {
+			frame.insideVerts++;
+		}
 		frame.verts.push_back(v);
 	};
 

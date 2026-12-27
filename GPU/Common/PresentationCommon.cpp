@@ -1130,7 +1130,10 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		advanceReplayVerts_.insert(advanceReplayVerts_.end(),
 			capture.verts.begin() + start, capture.verts.begin() + start + count);
 	}
-	if (advanceReplayVerts_.empty()) {
+	if (advanceReplayVerts_.empty() || capture.insideVerts == 0) {
+		// Recorded geometry that never lands inside the clip volume
+		// would replay as an all-clear buffer, which is worse than the
+		// phase 2a display-depth fallback. Let the caller fall back.
 		return false;
 	}
 	if (!advanceReplayLogged_) {
@@ -1205,7 +1208,17 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 		return;
 	}
 	// Phase 2b first: G-buffer replayed from captured GE 3D draws.
-	if (PrepareAdvanceGBuffer(w, h)) {
+	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
+	if ((advanceLogCounter_++ % 120) == 0) {
+		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d dominant=%08x fallback=%s",
+			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
+			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
+			capture.verts.size(), capture.insideVerts,
+			capture.empty() ? 0 : capture.DominantFramebufAddr(),
+			gbufferOk ? "none" : "phase2a-display-depth");
+	}
+	if (gbufferOk) {
 		return;
 	}
 	if (!srcFramebuffer_) {

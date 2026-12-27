@@ -50,6 +50,10 @@ struct AdvanceCaptureFrame {
 	float farZ = 0.0f;
 	int recordedDraws = 0;
 	int skippedDraws = 0;
+	int skippedThroughOrClear = 0;
+	int skippedNoDepth = 0;
+	int skippedBlended = 0;
+	int insideVerts = 0;
 	bool overflowed = false;
 
 	bool empty() const { return draws.empty() || verts.empty(); }
