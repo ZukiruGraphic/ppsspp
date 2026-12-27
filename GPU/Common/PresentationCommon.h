@@ -20,6 +20,7 @@
 #include "Common/Common.h"
 #include "Common/GPU/Shader.h"
 #include "Common/System/Display.h"
+#include "GPU/Common/AdvanceCapture.h"
 
 struct CardboardSettings {
 	bool enabled;
@@ -161,6 +162,7 @@ public:
 			restorePostShader_ = false;
 		}
 		presentedThisFrame_ = false;
+		AdvanceCaptureBeginFrame();
 	}
 	bool PresentedThisFrame() const {
 		return presentedThisFrame_;
@@ -209,10 +211,13 @@ protected:
 
 	bool BindSource(int binding, bool bindStereo);
 
-	// Advance shaders (phase 2a): linearized depth (sampler3) and
-	// depth-derived screen-space normal (sampler4), generated from the
-	// source framebuffer's depth attachment before the post chain runs.
+	// Advance shaders: depth (sampler3), normal (sampler4), material
+	// (sampler5) and vertex color (sampler6). Phase 2b replays captured
+	// GE 3D draws into a G-buffer; phase 2a's display-depth passes are
+	// the fallback when no capture is available.
 	bool CompileAdvancePipelines();
+	bool CompileAdvanceGBufferPipeline();
+	bool PrepareAdvanceGBuffer(int w, int h);
 	void PrepareAdvanceBuffers(int vertsOffset);
 	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);
 	static bool ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo);
@@ -247,8 +252,14 @@ protected:
 	// Advance shader buffers, sized to the source framebuffer.
 	Draw::Framebuffer *advanceDepthFramebuffer_ = nullptr;
 	Draw::Framebuffer *advanceNormalFramebuffer_ = nullptr;
+	Draw::Framebuffer *advanceMaterialFramebuffer_ = nullptr;
+	Draw::Framebuffer *advanceVertexColorFramebuffer_ = nullptr;
 	Draw::Pipeline *advanceDepthPipeline_ = nullptr;
 	Draw::Pipeline *advanceNormalPipeline_ = nullptr;
+	Draw::Pipeline *advanceGBufferPipeline_ = nullptr;
+	Draw::Buffer *advanceCaptureBuffer_ = nullptr;
+	size_t advanceCaptureBufferSize_ = 0;
+	bool advanceGBufferValid_ = false;
 	int advanceBufferWidth_ = 0;
 	int advanceBufferHeight_ = 0;
 	bool advanceBuffersNeeded_ = false;

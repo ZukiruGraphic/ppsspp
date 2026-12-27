@@ -314,11 +314,19 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	uniforms->setting2[2] = GetShaderSettingValue(shaderInfo, 6, "SettingCurrentValue7");
 	uniforms->setting2[3] = GetShaderSettingValue(shaderInfo, 7, "SettingCurrentValue8");
 
-	// Advance shaders: the PSP projection near/far aren't known here, so
-	// depth linearization uses an assumed ratio (see docs/AdvanceShaders.md).
-	uniforms->depthParams[0] = 1.0f;    // assumed near
-	uniforms->depthParams[1] = 100.0f;  // assumed far
-	uniforms->depthParams[2] = 100.0f;  // far / near
+	// Advance shaders: with GE capture (phase 2b) these are the game's
+	// actual projection near/far; the phase 2a fallback linearization
+	// uses the assumed ratio instead (see docs/AdvanceShaders.md).
+	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+	if (advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
+		uniforms->depthParams[0] = capture.nearZ;
+		uniforms->depthParams[1] = capture.farZ;
+		uniforms->depthParams[2] = capture.farZ / capture.nearZ;
+	} else {
+		uniforms->depthParams[0] = 1.0f;    // assumed near
+		uniforms->depthParams[1] = 100.0f;  // assumed far
+		uniforms->depthParams[2] = 100.0f;  // far / near
+	}
 	uniforms->depthParams[3] = 6.0f;    // screen-space normal strength
 }
 
@@ -418,6 +426,8 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 		ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
 		advanceBuffersNeeded_ = false;
 	}
+	// Phase 2b: record GE 3D draws only while an advance shader needs them.
+	AdvanceCaptureSetEnabled(advanceBuffersNeeded_);
 
 	usePostShader_ = true;
 	return true;
@@ -759,12 +769,19 @@ void PresentationCommon::DestroyPostShader() {
 	DoReleaseVector(previousFramebuffers_);
 	DoRelease(advanceDepthFramebuffer_);
 	DoRelease(advanceNormalFramebuffer_);
+	DoRelease(advanceMaterialFramebuffer_);
+	DoRelease(advanceVertexColorFramebuffer_);
 	DoRelease(advanceDepthPipeline_);
 	DoRelease(advanceNormalPipeline_);
+	DoRelease(advanceGBufferPipeline_);
+	DoRelease(advanceCaptureBuffer_);
+	advanceCaptureBufferSize_ = 0;
 	advanceBufferWidth_ = 0;
 	advanceBufferHeight_ = 0;
 	advanceBuffersNeeded_ = false;
 	advanceBuffersValid_ = false;
+	advanceGBufferValid_ = false;
+	AdvanceCaptureSetEnabled(false);
 	postShaderInfo_.clear();
 	postShaderFBOUsage_.clear();
 }
@@ -958,18 +975,229 @@ bool PresentationCommon::CompileAdvancePipelines() {
 	return true;
 }
 
+// Advance shaders phase 2b: replay captured GE 3D draws (already in clip
+// space, with view-space normals) into G-buffer targets. One pipeline,
+// four passes selected by u_setting.x: 0 depth, 1 normal, 2 material,
+// 3 vertex color. u_setting.y/z map raw depth 0..1 to the backend's
+// clip z range.
+static const char *advanceGBufferVertexShader = R"(
+#ifdef GL_ES
+precision highp float;
+precision mediump int;
+#endif
+attribute vec4 Position;
+attribute vec4 Normal;
+attribute vec4 Color0;
+attribute vec4 Color1;
+attribute vec2 TexCoord0;
+uniform vec4 u_setting;
+varying vec4 v_texcoord0;
+varying vec4 v_texcoord1;
+varying vec4 v_texcoord2;
+varying vec4 v_texcoord3;
+void main() {
+	v_texcoord0 = Normal;
+	v_texcoord1 = Color0;
+	v_texcoord2 = Color1;
+	v_texcoord3 = vec4(TexCoord0, Position.z / max(Position.w, 0.000001), 0.0);
+	gl_Position = vec4(Position.x, Position.y, Position.z * u_setting.y + u_setting.z * Position.w, Position.w);
+}
+)";
+
+static const char *advanceGBufferFragmentShader = R"(
+#ifdef GL_ES
+precision highp float;
+precision mediump int;
+#endif
+uniform vec4 u_setting;
+varying vec4 v_texcoord0;
+varying vec4 v_texcoord1;
+varying vec4 v_texcoord2;
+varying vec4 v_texcoord3;
+void main() {
+	if (u_setting.x < 0.5) {
+		// Depth: .r linear view depth, .g raw depth.
+		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, 0.0, 1.0);
+	} else if (u_setting.x < 1.5) {
+		vec3 n = v_texcoord0.xyz;
+		float len = length(n);
+		n = len > 0.0001 ? n / len : vec3(0.0, 0.0, 1.0);
+		gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+	} else if (u_setting.x < 2.5) {
+		gl_FragColor = v_texcoord1;
+	} else {
+		gl_FragColor = v_texcoord2;
+	}
+}
+)";
+
+bool PresentationCommon::CompileAdvanceGBufferPipeline() {
+	if (advanceGBufferPipeline_) {
+		return true;
+	}
+	UniformBufferDesc uniformDesc{ sizeof(PostShaderUniforms), {
+		{ "gl_HalfPixel", 0, -1, UniformType::FLOAT4, offsetof(PostShaderUniforms, gl_HalfPixel) },
+		{ "u_texelDelta", 1, 1, UniformType::FLOAT2, offsetof(PostShaderUniforms, texelDelta) },
+		{ "u_pixelDelta", 2, 2, UniformType::FLOAT2, offsetof(PostShaderUniforms, pixelDelta) },
+		{ "u_time", 3, 3, UniformType::FLOAT4, offsetof(PostShaderUniforms, time) },
+		{ "u_timeDelta", 4, 4, UniformType::FLOAT4, offsetof(PostShaderUniforms, timeDelta) },
+		{ "u_setting", 5, 5, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting) },
+		{ "u_setting2", 6, 6, UniformType::FLOAT4, offsetof(PostShaderUniforms, setting2) },
+		{ "u_depthParams", 7, 7, UniformType::FLOAT4, offsetof(PostShaderUniforms, depthParams) },
+		{ "u_video", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
+		{ "u_vr", 9, 9, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
+	} };
+
+	std::string vsError, fsError;
+	Draw::ShaderModule *vs = CompileShaderModule(ShaderStage::Vertex, GLSL_1xx, advanceGBufferVertexShader, &vsError);
+	Draw::ShaderModule *fs = CompileShaderModule(ShaderStage::Fragment, GLSL_1xx, advanceGBufferFragmentShader, &fsError);
+	if (!vs || !fs) {
+		ERROR_LOG(Log::FrameBuf, "Advance G-buffer shader failed: %s %s", vsError.c_str(), fsError.c_str());
+		if (vs) vs->Release();
+		if (fs) fs->Release();
+		return false;
+	}
+
+	using namespace Draw;
+	InputLayoutDesc inputDesc = {
+		sizeof(AdvanceCaptureVertex),
+		{
+			{ SEM_POSITION, DataFormat::R32G32B32A32_FLOAT, 0 },
+			{ SEM_NORMAL, DataFormat::R32G32B32A32_FLOAT, 16 },
+			{ SEM_COLOR0, DataFormat::R32G32B32A32_FLOAT, 32 },
+			{ SEM_COLOR1, DataFormat::R32G32B32A32_FLOAT, 48 },
+			{ SEM_TEXCOORD0, DataFormat::R32G32_FLOAT, 64 },
+		},
+	};
+	InputLayout *inputLayout = draw_->CreateInputLayout(inputDesc);
+	DepthStencilState *depth = draw_->CreateDepthStencilState({ true, true, Comparison::LESS_EQUAL });
+	BlendState *blendOff = draw_->CreateBlendState({ false, 0xF });
+	RasterState *rasterNoCull = draw_->CreateRasterState({});
+	PipelineDesc pipelineDesc{ Primitive::TRIANGLE_LIST, { vs, fs }, inputLayout, depth, blendOff, rasterNoCull, &uniformDesc };
+	advanceGBufferPipeline_ = draw_->CreateGraphicsPipeline(pipelineDesc, "advance_gbuffer");
+	inputLayout->Release();
+	depth->Release();
+	blendOff->Release();
+	rasterNoCull->Release();
+	vs->Release();
+	fs->Release();
+	return advanceGBufferPipeline_ != nullptr;
+}
+
+bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
+	advanceGBufferValid_ = false;
+	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+	if (capture.empty() || !CompileAdvanceGBufferPipeline()) {
+		return false;
+	}
+	const uint32_t dominantAddr = capture.DominantFramebufAddr();
+
+	// (Re)allocate the four G-buffer targets, each with its own depth
+	// attachment for occlusion during replay.
+	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ ||
+			!advanceNormalFramebuffer_ || !advanceMaterialFramebuffer_ || !advanceVertexColorFramebuffer_) {
+		DoRelease(advanceDepthFramebuffer_);
+		DoRelease(advanceNormalFramebuffer_);
+		DoRelease(advanceMaterialFramebuffer_);
+		DoRelease(advanceVertexColorFramebuffer_);
+		advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_depth" });
+		advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_normal" });
+		advanceMaterialFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_material" });
+		advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
+		advanceBufferWidth_ = w;
+		advanceBufferHeight_ = h;
+		if (!advanceDepthFramebuffer_ || !advanceNormalFramebuffer_ || !advanceMaterialFramebuffer_ || !advanceVertexColorFramebuffer_) {
+			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance G-buffer %dx%d", w, h);
+			return false;
+		}
+	}
+
+	// Upload captured vertices.
+	const size_t bufferSize = capture.verts.size() * sizeof(AdvanceCaptureVertex);
+	if (!advanceCaptureBuffer_ || advanceCaptureBufferSize_ < bufferSize) {
+		DoRelease(advanceCaptureBuffer_);
+		advanceCaptureBufferSize_ = bufferSize;
+		advanceCaptureBuffer_ = draw_->CreateBuffer(bufferSize, Draw::BufferUsageFlag::DYNAMIC | Draw::BufferUsageFlag::VERTEXDATA);
+		if (!advanceCaptureBuffer_) {
+			return false;
+		}
+	}
+	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)capture.verts.data(), 0, bufferSize, Draw::UPDATE_DISCARD);
+
+	ShaderInfo dummy{};
+	PostShaderUniforms uniforms;
+	CalculatePostShaderUniforms(w, h, w, h, &dummy, &uniforms);
+	// Clip z mapping: GL wants [-w, w], Vulkan/D3D11 want [0, w].
+	const bool depthMinusOneToOne = lang_ != GLSL_VULKAN && lang_ != HLSL_D3D11;
+	uniforms.setting[1] = depthMinusOneToOne ? 2.0f : 1.0f;
+	uniforms.setting[2] = depthMinusOneToOne ? -1.0f : 0.0f;
+
+	struct Pass {
+		Draw::Framebuffer *fbo;
+		float mode;
+		uint32_t clearColor;
+		const char *tag;
+	};
+	const Pass passes[4] = {
+		{ advanceDepthFramebuffer_, 0.0f, 0xFF00FFFF, "AdvanceGDepth" },
+		{ advanceNormalFramebuffer_, 1.0f, 0xFFFF8080, "AdvanceGNormal" },
+		{ advanceMaterialFramebuffer_, 2.0f, 0x00000000, "AdvanceGMaterial" },
+		{ advanceVertexColorFramebuffer_, 3.0f, 0x00000000, "AdvanceGVColor" },
+	};
+	for (const Pass &pass : passes) {
+		uniforms.setting[0] = pass.mode;
+		draw_->BindFramebufferAsRenderTarget(pass.fbo,
+			{ Draw::RPAction::CLEAR, Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, pass.clearColor, 1.0f, 0, pass.tag }, pass.tag);
+		draw_->SetViewport(Draw::Viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f});
+		draw_->BindPipeline(advanceGBufferPipeline_);
+		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
+		for (const AdvanceCaptureDraw &draw : capture.draws) {
+			if (draw.framebufAddr != dominantAddr) {
+				continue;
+			}
+			// GE scissor, scaled from PSP pixels to the G-buffer size.
+			const float scaleX = (float)w / (float)draw.rtWidth;
+			const float scaleY = (float)h / (float)draw.rtHeight;
+			const int sx = std::max(0, (int)(draw.scissor[0] * scaleX));
+			const int sy = std::max(0, (int)(draw.scissor[1] * scaleY));
+			const int sw = std::min(w - sx, (int)((draw.scissor[2] - draw.scissor[0] + 1) * scaleX));
+			const int sh = std::min(h - sy, (int)((draw.scissor[3] - draw.scissor[1] + 1) * scaleY));
+			if (sw <= 0 || sh <= 0) {
+				continue;
+			}
+			draw_->SetScissorRect(sx, sy, sw, sh);
+			draw_->Draw((int)draw.count, (int)draw.start);
+		}
+	}
+	draw_->SetScissorRect(0, 0, w, h);
+	advanceGBufferValid_ = true;
+	advanceBuffersValid_ = true;
+	return true;
+}
+
 void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	advanceBuffersValid_ = false;
+	advanceGBufferValid_ = false;
 	if (!advanceBuffersNeeded_ || !advanceDepthPipeline_ || !advanceNormalPipeline_) {
+		return;
+	}
+	int w = 0, h = 0;
+	if (srcFramebuffer_) {
+		draw_->GetFramebufferDimensions(srcFramebuffer_, &w, &h);
+	} else {
+		w = renderWidth_;
+		h = renderHeight_;
+	}
+	if (w <= 0 || h <= 0) {
+		return;
+	}
+	// Phase 2b first: G-buffer replayed from captured GE 3D draws.
+	if (PrepareAdvanceGBuffer(w, h)) {
 		return;
 	}
 	if (!srcFramebuffer_) {
 		// Texture source (software rendering / video): no depth attachment.
-		return;
-	}
-	int w = 0, h = 0;
-	draw_->GetFramebufferDimensions(srcFramebuffer_, &w, &h);
-	if (w <= 0 || h <= 0) {
 		return;
 	}
 	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ || !advanceNormalFramebuffer_) {
@@ -1030,10 +1258,15 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 		BindSource(3, false);
 		BindSource(4, false);
 	}
-	// Phase 2a placeholders: material (sampler5) and vertex color/light
-	// (sampler6) are the original frame color until GE MRT capture lands.
-	BindSource(5, false);
-	BindSource(6, false);
+	if (advanceGBufferValid_ && advanceMaterialFramebuffer_ && advanceVertexColorFramebuffer_) {
+		draw_->BindFramebufferAsTexture(advanceMaterialFramebuffer_, 5, Draw::Aspect::COLOR_BIT, 0);
+		draw_->BindFramebufferAsTexture(advanceVertexColorFramebuffer_, 6, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		// Fallback placeholders: material (sampler5) and vertex
+		// color/light (sampler6) are the original frame color.
+		BindSource(5, false);
+		BindSource(6, false);
+	}
 	draw_->BindSamplerStates(3, 1, &samplerNearest_);
 	draw_->BindSamplerStates(4, 1, &samplerNearest_);
 	draw_->BindSamplerStates(5, 1, &sampler);

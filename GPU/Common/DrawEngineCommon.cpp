@@ -30,6 +30,7 @@
 #include "Core/System.h"
 #include "Core/Config.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/AdvanceCapture.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/GPUStateSIMDUtil.h"
@@ -1549,6 +1550,12 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 	}
 
 	bool applySkin = dec_->skinInDecode;
+
+	// Advance shaders phase 2b: record eligible GE 3D draws for the
+	// G-buffer replay. Inert unless an advance shader is in the chain.
+	if (AdvanceCaptureEnabled()) {
+		AdvanceCaptureRecordPrim(verts, inds, prim, vertexCount, dec_, vertTypeID, clockwise);
+	}
 
 	DeferredInds &di = drawInds_[numDrawInds_++];
 	_dbg_assert_(numDrawInds_ <= MAX_DEFERRED_DRAW_INDS);

@@ -216,6 +216,9 @@
     <ClInclude Include="Common\Overlay.h">
       <Filter>Common</Filter>
     </ClInclude>
+    <ClInclude Include="Common\AdvanceCapture.h">
+      <Filter>Common</Filter>
+    </ClInclude>
     <ClInclude Include="Common\PresentationCommon.h">
       <Filter>Common</Filter>
     </ClInclude>
@@ -477,6 +480,9 @@
       <Filter>Software</Filter>
     </ClCompile>
     <ClCompile Include="Common\Overlay.cpp">
+      <Filter>Common</Filter>
+    </ClCompile>
+    <ClCompile Include="Common\AdvanceCapture.cpp">
       <Filter>Common</Filter>
     </ClCompile>
     <ClCompile Include="Common\PresentationCommon.cpp">

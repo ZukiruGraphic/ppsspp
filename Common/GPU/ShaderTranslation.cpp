@@ -142,6 +142,13 @@ bool ConvertToVulkanGLSL(std::string *dest, TranslatedShaderMetadata *destMetada
 	} replacements[] = {
 		{ ShaderStage::Vertex, "attribute vec4 a_position;", "layout(location = 0) in vec4 a_position;" },
 		{ ShaderStage::Vertex, "attribute vec2 a_texcoord0;", "layout(location = 3) in vec2 a_texcoord0;"},
+		// Advance G-buffer replay attributes; locations match the
+		// Draw::Semantic enum values used in its input layout.
+		{ ShaderStage::Vertex, "attribute vec4 Position;", "layout(location = 0) in vec4 Position;" },
+		{ ShaderStage::Vertex, "attribute vec4 Color0;", "layout(location = 1) in vec4 Color0;" },
+		{ ShaderStage::Vertex, "attribute vec4 Color1;", "layout(location = 2) in vec4 Color1;" },
+		{ ShaderStage::Vertex, "attribute vec2 TexCoord0;", "layout(location = 3) in vec2 TexCoord0;" },
+		{ ShaderStage::Vertex, "attribute vec4 Normal;", "layout(location = 5) in vec4 Normal;" },
 		{ ShaderStage::Vertex, "varying vec2 v_position;", "layout(location = 0) out vec2 v_position;" },
 		{ ShaderStage::Fragment, "varying vec2 v_position;", "layout(location = 0) in vec2 v_position;" },
 		{ ShaderStage::Fragment, "texture2D(", "texture(" },

@@ -116,6 +116,8 @@ set(GPU_SOURCES
 	Common/DrawEngineCommon.h
 	Common/Overlay.cpp
 	Common/Overlay.h
+	Common/AdvanceCapture.cpp
+	Common/AdvanceCapture.h
 	Common/PresentationCommon.cpp
 	Common/PresentationCommon.h
 	Common/ReinterpretFramebuffer.cpp

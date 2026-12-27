@@ -1,8 +1,8 @@
 # Advance shaders
 
 Advance shaders are post-processing shaders with ReShade-style controls and
-access to depth/normal buffers (phase 2a; material/light capture is a later
-phase). They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
+access to depth/normal/material buffers captured from the GE 3D rendering
+(phase 2b). They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
 managed from Settings > Graphics > Display layout & effects > Advance
 shaders. They run in the same chain as regular postprocessing shaders.
 
@@ -60,36 +60,59 @@ post shader settings.
 | `sampler2` | previous frame (`UsePreviousFrame`) |
 | `sampler3` | depth: linearized view depth in `.r` (0 near, 1 far), raw depth in `.g` |
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera) |
-| `sampler5` | material (placeholder in phase 2a: original frame color) |
-| `sampler6` | vertex color / light (placeholder in phase 2a: original frame color) |
+| `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
+| `sampler6` | vertex color rgba |
 
 Uniforms: `u_texelDelta`, `u_pixelDelta`, `u_time`, `u_timeDelta`,
 `u_setting` (settings 1-4), `u_setting2` (settings 5-8), `u_depthParams`,
 `u_video`, `u_vr`. Declare the ones you use, e.g. `uniform vec4 u_setting2;`.
 
-`u_depthParams` is `(assumedNear, assumedFar, far/near, normalStrength)`,
-currently `(1, 100, 100, 6)`.
+`u_depthParams` is `(near, far, far/near, normalStrength)`. With GE
+capture these are the game's actual projection near/far; in the fallback
+path they are the assumed `(1, 100, 100, 6)`.
 
-## Phase 2a depth/normal: what the data really is
+## Phase 2b GE capture: what the data really is
 
-Before the post chain runs, two built-in passes generate sampler3/4 at
-source resolution from the display framebuffer's depth attachment:
+While an advance shader is in the chain, eligible GE draws are recorded
+as they are submitted (`GPU/Common/AdvanceCapture.cpp`): vertices are
+decoded (skinning included), transformed through the game's actual
+world/view/proj matrices and viewport on the CPU, and replayed into a
+G-buffer at presentation time, before the post chain runs. The buffers
+therefore follow the 3D world, not the display framebuffer.
 
-- **Depth** is the real GE depth buffer of the presented framebuffer,
-  linearized with an assumed near/far ratio of 100 (the game's actual
-  projection near/far aren't known at presentation time). `.r` is that
-  approximation; `.g` is the untouched raw depth for shaders that want
-  their own curve. HUD/2D drawn into the same framebuffer writes depth
-  too, so menus and overlays show up in the depth map.
-- **Normal** is derived from the linearized depth (screen-space gradient),
-  not captured from GE vertex normals. Flat surfaces facing the camera
-  read as `0.5,0.5,1.0`; silhouettes and depth discontinuities produce
-  strong fringes. True GE normal/material capture (MRT during GE
-  rendering) is phase 2b.
-- If the source has no depth attachment (software rendering, video), or
-  the buffers fail to allocate, sampler3/4 fall back to the original
-  frame color so shaders still sample something defined.
-- sampler5/6 are placeholders (original color) until phase 2b.
+- **Depth** (`sampler3`): `.r` is linear view depth normalized with the
+  game's real projection near/far (derived from the proj matrix; sky and
+  far geometry read 1), `.g` is raw NDC depth 0..1. Only opaque-ish 3D
+  triangles are captured: through-mode (2D/HUD), clear mode, rectangles,
+  draws with depth test and write both off, and alpha-blended draws whose
+  alpha can be below 1 are excluded, so HUD/menus do not appear. Only
+  draws targeting the dominant framebuffer of the frame are replayed, so
+  render-to-texture passes don't pollute the buffer.
+- **Normal** (`sampler4`): the GE vertex normal transformed by
+  world then view (view-space, encoded rgb). Games whose meshes have no
+  normals record a facing normal (0.5, 0.5, 1.0); there is no
+  screen-space reconstruction in the capture path.
+- **Material** (`sampler5`): GE material diffuse (or vertex color when
+  materialupdate selects it) in rgb, specular luminance in a. Texture
+  albedo is not sampled yet; uv is recorded for that future pass, so
+  alpha-tested foliage still writes full quads.
+- **Vertex color** (`sampler6`): interpolated vertex color.
+- Capture is capped (600k expanded vertices per frame) and completely
+  inert when no advance shader is in the chain. It costs a second CPU
+  vertex decode plus four replay passes (depth/normal/material/vertex
+  color) at presentation; expect a performance hit while advance
+  shaders are enabled.
+- Splines/beziers and immediate-mode prims are not recorded yet.
+
+### Fallback (phase 2a)
+
+If nothing was captured this frame (2D game, software rendering, capture
+overflow before any draw), the buffers are generated from the display
+framebuffer's depth attachment instead: depth linearized with an assumed
+near/far ratio of 100 (HUD included), normal derived from the depth
+gradient, and sampler5/6 bound to the original frame color. If that also
+fails, sampler3-6 fall back to the source color so shaders still sample
+something defined.
 
 ## Raw graphics extraction (planned)
 
