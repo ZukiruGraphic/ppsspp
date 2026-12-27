@@ -219,6 +219,7 @@ protected:
 	bool CompileAdvanceGBufferPipeline(bool compact);
 	bool PrepareAdvanceGBuffer(int w, int h);
 	void PrepareAdvanceBuffers(int vertsOffset);
+	void PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h);
 	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);
 	static bool ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo);
 
@@ -279,6 +280,16 @@ protected:
 	int advancePassCount_ = 0;
 	bool advanceBuffersNeeded_ = false;
 	bool advanceBuffersValid_ = false;
+	// Last presented capture frame prepared into the FBOs above.
+	// Duplicate presents of the same GE frame (30fps game on a 60Hz
+	// display, render-duplicate-frames) reuse them instead of
+	// replaying or falling back, which flickered between looks.
+	uint64_t advancePreparedFrameId_ = 0;
+	int advancePreparedWidth_ = 0;
+	int advancePreparedHeight_ = 0;
+	uint32_t advancePreparedNeeds_ = 0;
+	bool advancePreparedValid_ = false;
+	bool advancePreparedGBufferValid_ = false;
 	
 	Draw::Pipeline *stereoPipeline_ = nullptr;
 	ShaderInfo *stereoShaderInfo_ = nullptr;

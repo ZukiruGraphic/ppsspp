@@ -105,7 +105,7 @@ therefore follow the 3D world, not the display framebuffer.
   materialupdate selects it) in rgb, specular luminance in a. Texture
   albedo is not sampled yet.
 - **Vertex color** (`sampler6`): interpolated vertex color.
-- Capture is capped (262k expanded vertices per frame) and completely
+- Capture is capped (320k expanded vertices per frame) and completely
   inert when no advance shader is in the chain. Performance: only the
   passes the chain actually samples are replayed (detected from
   `sampler3`..`sampler6` in the fragment source, unioned with
@@ -118,6 +118,13 @@ therefore follow the 3D world, not the display framebuffer.
   0.25-1.0). Lower scale softens buffer edges; alignment is unchanged.
   The throttled `Advance buffers:` log line reports capture/replay ms,
   pass count, scale and alpha cache hits.
+- Frame correspondence: recording accumulates until the actual
+  display flip and is snapshotted there, so the G-buffer matches the
+  displayed color frame even when a 30fps game renders across two
+  vblanks. Duplicate presents between flips reuse the same buffers
+  (no replay, no fallback alternation). Alpha masks are mipmapped
+  coverage in the atlas, and sampler3 (depth) is bound nearest while
+  sampler4 (normal) is linear, to keep silhouettes stable in motion.
 - Splines/beziers and immediate-mode prims are not recorded yet.
 
 ### Fallback (phase 2a)

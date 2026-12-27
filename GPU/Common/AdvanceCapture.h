@@ -108,6 +108,7 @@ struct AdvanceCaptureFrame {
 	uint64_t captureTicks = 0;  // time_now_fast_ticks spent recording
 	bool cameraHack = false;  // 3D camera hacks changed the render matrices this frame
 	bool overflowed = false;
+	uint64_t frameId = 0;  // flip counter value when this frame was snapshotted
 
 	bool empty() const { return draws.empty() || (verts.empty() && vertsCompact.empty()); }
 	size_t vertCount() const { return verts.size() + vertsCompact.size(); }
@@ -124,8 +125,17 @@ void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs = ADVANCE_NEED_ALL);
 bool AdvanceCaptureEnabled();
 uint32_t AdvanceCaptureNeeds();
 
-// Called at presentation BeginFrame: starts a fresh capture.
+// Called at presentation BeginFrame (every host frame/vblank). Does
+// NOT clear the recording: a 30fps game renders one GE frame across
+// two vblanks, and clearing per vblank presented half-geometry
+// buffers alternating with the other half (flicker in motion).
 void AdvanceCaptureBeginFrame();
+
+// Called on actual display flip: snapshots the recording as the
+// presented frame (the geometry that produced the displayed color
+// frame) and starts a fresh recording for the next GE frame.
+// Duplicate presents between flips reuse the snapshot.
+void AdvanceCaptureFlip();
 
 // Called from DrawEngineCommon::SubmitPrim for every submitted prim.
 // Classification (through/clear/blended/HUD-ish) happens inside.

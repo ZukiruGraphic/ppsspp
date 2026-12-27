@@ -37,6 +37,7 @@
 #include "Core/HW/Display.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
+#include "GPU/Common/AdvanceCapture.h"
 
 // Called when vblank happens (like an internal interrupt.)  Not part of state, should be static.
 static std::mutex listenersLock;
@@ -306,6 +307,11 @@ void DisplayFireFlip() {
 
 void DisplayFireActualFlip() {
 	actualFlips++;
+	// Advance shaders: the geometry recorded since the last flip
+	// produced the frame now being displayed; snapshot it so the
+	// G-buffer presented with this color frame matches it, and
+	// duplicate presents between flips reuse the same snapshot.
+	AdvanceCaptureFlip();
 }
 
 void __DisplayListenFlip(FlipCallback callback, void *userdata) {

@@ -822,6 +822,9 @@ void PresentationCommon::DestroyPostShader() {
 	advanceBuffersNeeded_ = false;
 	advanceBuffersValid_ = false;
 	advanceGBufferValid_ = false;
+	advancePreparedFrameId_ = 0;
+	advancePreparedValid_ = false;
+	advancePreparedGBufferValid_ = false;
 	advanceReplayLogged_ = false;
 	advanceReplayVerts_.clear();
 	advanceReplayVertsCompact_.clear();
@@ -1222,22 +1225,26 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	struct AtlasRect { int x, y; bool placed; };
 	std::vector<AtlasRect> atlasRects(capture.alphaTextures.size(), {0, 0, false});
 	const int atlasW = 1024;
-	int shelfX = 2, shelfY = 0, shelfH = 1;
+	// 4px edge-replicated padding per mask: the atlas is mipmapped
+	// (see below), and without padding neighbouring masks bleed
+	// into each other at coarse mips, making cutout edges crawl.
+	constexpr int atlasPad = 4;
+	int shelfX = 2 + atlasPad, shelfY = atlasPad, shelfH = 1;
 	for (size_t i = 0; i < capture.alphaTextures.size(); i++) {
 		const auto &tex = capture.alphaTextures[i];
-		if (tex->width + 2 > atlasW) {
+		if (tex->width + 2 * atlasPad > atlasW) {
 			continue;
 		}
-		if (shelfX + tex->width + 1 > atlasW) {
-			shelfY += shelfH + 1;
-			shelfX = 0;
+		if (shelfX + tex->width + atlasPad > atlasW) {
+			shelfY += shelfH + 2 * atlasPad;
+			shelfX = atlasPad;
 			shelfH = 0;
 		}
 		atlasRects[i] = {shelfX, shelfY, true};
-		shelfX += tex->width + 1;
+		shelfX += tex->width + 2 * atlasPad;
 		shelfH = std::max(shelfH, tex->height);
 	}
-	const int atlasH = std::max(1, shelfY + shelfH);
+	const int atlasH = std::max(1, shelfY + shelfH + atlasPad);
 	bool needAtlas = capture.alphaDraws > 0;
 	uint64_t atlasKey = 1469598103934665603ull;
 	if (needAtlas) {
@@ -1263,12 +1270,15 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 				continue;
 			}
 			const auto &tex = capture.alphaTextures[i];
-			for (int y = 0; y < tex->height; y++) {
-				uint8_t *dst = &atlas[((size_t)(atlasRects[i].y + y) * atlasW + atlasRects[i].x) * 4];
-				const uint8_t *src = &tex->passMask[(size_t)y * tex->width];
-				for (int x = 0; x < tex->width; x++) {
-					dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = 255;
-					dst[x * 4 + 3] = src[x];
+			for (int y = -atlasPad; y < tex->height + atlasPad; y++) {
+				const int cy = std::max(0, std::min(tex->height - 1, y));
+				uint8_t *dst = &atlas[((size_t)(atlasRects[i].y + y) * atlasW + atlasRects[i].x - atlasPad) * 4];
+				const uint8_t *src = &tex->passMask[(size_t)cy * tex->width];
+				for (int x = -atlasPad; x < tex->width + atlasPad; x++) {
+					const int cx = std::max(0, std::min(tex->width - 1, x));
+					uint8_t *px = dst + (x + atlasPad) * 4;
+					px[0] = px[1] = px[2] = 255;
+					px[3] = src[cx];
 				}
 			}
 		}
@@ -1279,8 +1289,15 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		desc.width = atlasW;
 		desc.height = atlasH;
 		desc.depth = 1;
-		desc.mipLevels = 1;
-		desc.generateMips = false;
+		// Mipmapped mask: at half-res replay the level-0 mask aliases
+		// badly under minification (foliage edges shimmer/crawl in
+		// motion). Sampling coverage from mips and discarding at 0.5
+		// keeps cutout silhouettes temporally stable.
+		desc.mipLevels = 0;
+		while ((atlasW >> desc.mipLevels) > 0 && (atlasH >> desc.mipLevels) > 0) {
+			desc.mipLevels++;
+		}
+		desc.generateMips = true;
 		desc.tag = "advance_alpha_atlas";
 		desc.initData.push_back(atlas.data());
 		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
@@ -1482,7 +1499,10 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 		if (advanceAlphaAtlas_) {
 			draw_->BindTexture(0, advanceAlphaAtlas_);
-			draw_->BindSamplerStates(0, 1, &samplerNearest_);
+			// Linear+mip: coverage-averaged alpha discard (see atlas
+			// creation). Constant-uv verts (opaque/clear texels) have
+			// zero derivatives, so they still sample mip 0 exactly.
+			draw_->BindSamplerStates(0, 1, &samplerLinear_);
 		}
 		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
 		draw_->SetScissorRect(0, 0, w, h);
@@ -1498,6 +1518,7 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	advanceBuffersValid_ = false;
 	advanceGBufferValid_ = false;
 	if (!advanceBuffersNeeded_) {
+		advancePreparedFrameId_ = 0;
 		return;
 	}
 	int srcW = 0, srcH = 0;
@@ -1516,6 +1537,27 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	// UVs are normalized, so alignment/gepeng is unchanged.
 	const int w = std::max(16, (int)lroundf(srcW * advanceBufferScale_));
 	const int h = std::max(16, (int)lroundf(srcH * advanceBufferScale_));
+	// Duplicate present of the same GE frame: the FBOs still hold
+	// exactly this frame's buffers. Reuse them (stable image, no
+	// replay cost) instead of re-preparing from an empty/partial
+	// recording or alternating with the phase 2a fallback.
+	const uint64_t frameId = AdvanceCaptureGetFrame().frameId;
+	if (frameId != 0 && frameId == advancePreparedFrameId_ && w == advancePreparedWidth_ &&
+			h == advancePreparedHeight_ && advanceNeeds_ == advancePreparedNeeds_) {
+		advanceBuffersValid_ = advancePreparedValid_;
+		advanceGBufferValid_ = advancePreparedGBufferValid_;
+		return;
+	}
+	PrepareAdvanceBuffersImpl(vertsOffset, w, h);
+	advancePreparedFrameId_ = frameId;
+	advancePreparedWidth_ = w;
+	advancePreparedHeight_ = h;
+	advancePreparedNeeds_ = advanceNeeds_;
+	advancePreparedValid_ = advanceBuffersValid_;
+	advancePreparedGBufferValid_ = advanceGBufferValid_;
+}
+
+void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h) {
 	// Phase 2b first: G-buffer replayed from captured GE 3D draws.
 	const double replayStart = time_now_d();
 	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
@@ -1523,7 +1565,7 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 		const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d",
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
 			capture.vertCount(), capture.insideVerts,
@@ -1533,7 +1575,8 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 			gbufferOk ? "none" : "phase2a-display-depth",
 			advanceNeeds_, advancePassCount_, advanceBufferScale_, w, h,
 			captureMs, advanceReplayMs_,
-			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_);
+			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
+			capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId);
 	}
 	if (gbufferOk) {
 		return;
@@ -1632,9 +1675,11 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	} else {
 		BindSource(6, false);
 	}
-	// Buffers may be below source resolution; linear filtering keeps
-	// the upscale smooth instead of blocky.
-	draw_->BindSamplerStates(3, 1, &samplerLinear_);
+	// Buffers may be below source resolution. Normal upscales
+	// linearly (smooth), but depth must not: linear interpolation
+	// across a silhouette invents mid-depth halos that swim in
+	// motion. Nearest depth is blockier and temporally stable.
+	draw_->BindSamplerStates(3, 1, &samplerNearest_);
 	draw_->BindSamplerStates(4, 1, &samplerLinear_);
 	draw_->BindSamplerStates(5, 1, &sampler);
 	draw_->BindSamplerStates(6, 1, &sampler);

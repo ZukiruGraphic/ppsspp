@@ -24,43 +24,20 @@
 
 static bool g_advanceCaptureEnabled = false;
 static uint32_t g_advanceNeeds = ADVANCE_NEED_ALL;
-static AdvanceCaptureFrame g_advanceCaptureFrame;
+// Recording accumulates GE draws until the display flip that shows
+// the frame they produced; presented is that snapshot. Clearing the
+// recording per host frame (vblank) split a 30fps game's frame into
+// two half-geometry captures presented against the previous color
+// frame, which flickered/swam in motion and alternated with the
+// phase 2a fallback on duplicate presents.
+static AdvanceCaptureFrame g_recordingFrame;
+static AdvanceCaptureFrame g_presentedFrame;
+static uint64_t g_flipCounter = 0;
 
-// Expanded triangle vertices per frame. A busy PSP scene is well under
-// this; the cap only guards against pathological accumulation when
-// presentation doesn't run for several frames.
-// 262k verts * 72 bytes = ~19MB replay buffer (40 bytes/vert in the
-// compact depth/normal-only layout). The Vulkan thin3d Draw
-// copies the whole bound buffer into the push pool on every draw call,
-// so replay cost scales with buffer size; keep this modest.
-static constexpr size_t MAX_CAPTURE_VERTS = 262144;
-
-void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs) {
-	if (enabled != g_advanceCaptureEnabled) {
-		INFO_LOG(Log::FrameBuf, "AdvanceCapture %s", enabled ? "enabled" : "disabled");
-	}
-	g_advanceCaptureEnabled = enabled;
-	g_advanceNeeds = needs ? needs : (uint32_t)ADVANCE_NEED_ALL;
-	if (!enabled) {
-		// Release the big buffers; the alpha mask cache is kept so
-		// re-enabling a test shader doesn't re-decode every texture.
-		g_advanceCaptureFrame = AdvanceCaptureFrame();
-	}
-}
-
-bool AdvanceCaptureEnabled() {
-	return g_advanceCaptureEnabled;
-}
-
-uint32_t AdvanceCaptureNeeds() {
-	return g_advanceNeeds;
-}
-
-void AdvanceCaptureBeginFrame() {
+static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	// Clear in place: assigning a fresh frame freed the vertex vectors
 	// every frame, so capture paid realloc+copy growth from zero on
 	// every single frame.
-	AdvanceCaptureFrame &frame = g_advanceCaptureFrame;
 	frame.verts.clear();
 	frame.vertsCompact.clear();
 	frame.draws.clear();
@@ -84,8 +61,64 @@ void AdvanceCaptureBeginFrame() {
 	frame.overflowed = false;
 }
 
+// Expanded triangle vertices per frame. A busy PSP scene is well under
+// this; the cap only guards against pathological accumulation when
+// presentation doesn't run for several frames.
+// 262k verts * 72 bytes = ~19MB replay buffer (40 bytes/vert in the
+// compact depth/normal-only layout). The Vulkan thin3d Draw
+// copies the whole bound buffer into the push pool on every draw call,
+// so replay cost scales with buffer size; keep this modest.
+// 320k: truncation drops whole draws, and which draws survive
+// varies as the camera moves, so overflow pops geometry in motion.
+// The throttled log reports overflow=1 if this still binds.
+static constexpr size_t MAX_CAPTURE_VERTS = 327680;
+
+void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs) {
+	needs = needs ? needs : (uint32_t)ADVANCE_NEED_ALL;
+	if (enabled != g_advanceCaptureEnabled) {
+		INFO_LOG(Log::FrameBuf, "AdvanceCapture %s", enabled ? "enabled" : "disabled");
+	}
+	if (enabled && (!g_advanceCaptureEnabled || needs != g_advanceNeeds)) {
+		// Fresh recording: a partial frame, or verts in the other
+		// layout (compact vs full), would corrupt the snapshot.
+		ClearCaptureFrame(g_recordingFrame);
+	}
+	g_advanceCaptureEnabled = enabled;
+	g_advanceNeeds = needs;
+	if (!enabled) {
+		// Release the big buffers; the alpha mask cache is kept so
+		// re-enabling a test shader doesn't re-decode every texture.
+		g_recordingFrame = AdvanceCaptureFrame();
+		g_presentedFrame = AdvanceCaptureFrame();
+	}
+}
+
+bool AdvanceCaptureEnabled() {
+	return g_advanceCaptureEnabled;
+}
+
+uint32_t AdvanceCaptureNeeds() {
+	return g_advanceNeeds;
+}
+
+void AdvanceCaptureBeginFrame() {
+	// Host-frame boundary only; the recording keeps accumulating
+	// until the flip that displays the frame being rendered. See
+	// g_recordingFrame above.
+}
+
+void AdvanceCaptureFlip() {
+	if (!g_advanceCaptureEnabled) {
+		return;
+	}
+	// Swap capacities along with contents so neither side reallocs.
+	std::swap(g_recordingFrame, g_presentedFrame);
+	ClearCaptureFrame(g_recordingFrame);
+	g_presentedFrame.frameId = ++g_flipCounter;
+}
+
 const AdvanceCaptureFrame &AdvanceCaptureGetFrame() {
-	return g_advanceCaptureFrame;
+	return g_presentedFrame;
 }
 
 uint32_t AdvanceCaptureFrame::DominantFramebufAddr() const {
@@ -443,7 +476,7 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 			return (int)i;
 		}
 	}
-	if (frame.alphaTextures.size() >= 64) {
+	if (frame.alphaTextures.size() >= 96) {
 		frame.alphaSkipped++;
 		return -1;
 	}
@@ -451,7 +484,7 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	for (const auto &t : frame.alphaTextures) {
 		totalTexels += (size_t)t->width * t->height;
 	}
-	if (totalTexels + (size_t)w * h > (1u << 20)) {
+	if (totalTexels + (size_t)w * h > (2u << 20)) {
 		frame.alphaSkipped++;
 		return -1;
 	}
@@ -488,6 +521,14 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	auto cacheIt = g_alphaCache.find(key);
 	if (cacheIt != g_alphaCache.end()) {
 		frame.alphaCacheHits++;
+		// Refresh LRU position: eviction order was insertion-only,
+		// so hot masks got evicted and re-decoded (perf churn, and
+		// with the per-frame cap, masks popping in/out).
+		auto orderIt = std::find(g_alphaCacheOrder.begin(), g_alphaCacheOrder.end(), key);
+		if (orderIt != g_alphaCacheOrder.end()) {
+			g_alphaCacheOrder.erase(orderIt);
+			g_alphaCacheOrder.push_back(key);
+		}
 		if (cacheIt->second.result != 0) {
 			if (cacheIt->second.result == -2) {
 				frame.alphaDraws++;
@@ -548,7 +589,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	const bool needMaterial = (needs & ADVANCE_NEED_MATERIAL) != 0;
 	const bool needVColor = (needs & ADVANCE_NEED_VCOLOR) != 0;
 	const bool compact = !needMaterial && !needVColor;
-	AdvanceCaptureFrame &frame = g_advanceCaptureFrame;
+	AdvanceCaptureFrame &frame = g_recordingFrame;
 
 	// Classification: only opaque-ish 3D triangles enter the G-buffer.
 	// Through-mode is 2D/HUD, clear mode is clears, rectangles are
@@ -895,17 +936,32 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		n[0] /= len;
 		n[1] /= len;
 		n[2] /= len;
-		// Camera sits at the view-space origin: flip so the normal
-		// faces it, regardless of the game's winding convention.
-		const float centroid[3] = {
-			(vp[0][0] + vp[1][0] + vp[2][0]) / 3.0f,
-			(vp[0][1] + vp[1][1] + vp[2][1]) / 3.0f,
-			(vp[0][2] + vp[1][2] + vp[2][2]) / 3.0f,
-		};
-		if (n[0] * centroid[0] + n[1] * centroid[1] + n[2] * centroid[2] > 0.0f) {
-			n[0] = -n[0];
-			n[1] = -n[1];
-			n[2] = -n[2];
+		if (gstate.isCullEnabled()) {
+			// Winding-stable orientation: front faces are clockwise
+			// on screen (y down) when clockwise is set, which makes
+			// cross(e1,e2) face the camera in view space; reversed
+			// cull mode flips it. The view-dependent flip below
+			// changes sign as a triangle rotates edge-on, so its
+			// normal color flickers between opposites in motion.
+			if (!clockwise) {
+				n[0] = -n[0];
+				n[1] = -n[1];
+				n[2] = -n[2];
+			}
+		} else {
+			// Double-sided geometry (foliage etc.): camera sits at
+			// the view-space origin, flip so the normal faces it
+			// regardless of the game's winding convention.
+			const float centroid[3] = {
+				(vp[0][0] + vp[1][0] + vp[2][0]) / 3.0f,
+				(vp[0][1] + vp[1][1] + vp[2][1]) / 3.0f,
+				(vp[0][2] + vp[1][2] + vp[2][2]) / 3.0f,
+			};
+			if (n[0] * centroid[0] + n[1] * centroid[1] + n[2] * centroid[2] > 0.0f) {
+				n[0] = -n[0];
+				n[1] = -n[1];
+				n[2] = -n[2];
+			}
 		}
 		frame.faceNormalTris++;
 		for (int i = 0; i < 3; i++) {
@@ -953,7 +1009,8 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			emitTri(srcIndex(0), srcIndex(i - 1), srcIndex(i));
 		}
 	}
-	(void)clockwise;  // Replay does not cull; depth resolves visibility.
+	// Replay does not cull; depth resolves visibility. clockwise is
+	// used for face-normal orientation above.
 
 	draw.count = (uint32_t)(compact ? frame.vertsCompact.size() : frame.verts.size()) - draw.start;
 	if (draw.count > 0) {
@@ -969,5 +1026,5 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	}
 	const uint64_t startTicks = time_now_fast_ticks();
 	AdvanceCaptureRecordPrimImpl(verts, inds, prim, vertexCount, dec, vertTypeID, clockwise);
-	g_advanceCaptureFrame.captureTicks += time_now_fast_ticks() - startTicks;
+	g_recordingFrame.captureTicks += time_now_fast_ticks() - startTicks;
 }
