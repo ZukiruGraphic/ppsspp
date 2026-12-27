@@ -22,9 +22,15 @@ static AdvanceCaptureFrame g_advanceCaptureFrame;
 // Expanded triangle vertices per frame. A busy PSP scene is well under
 // this; the cap only guards against pathological accumulation when
 // presentation doesn't run for several frames.
-static constexpr size_t MAX_CAPTURE_VERTS = 600000;
+// 262k verts * 72 bytes = ~19MB replay buffer. The Vulkan thin3d Draw
+// copies the whole bound buffer into the push pool on every draw call,
+// so replay cost scales with buffer size; keep this modest.
+static constexpr size_t MAX_CAPTURE_VERTS = 262144;
 
 void AdvanceCaptureSetEnabled(bool enabled) {
+	if (enabled != g_advanceCaptureEnabled) {
+		INFO_LOG(Log::FrameBuf, "AdvanceCapture %s", enabled ? "enabled" : "disabled");
+	}
 	g_advanceCaptureEnabled = enabled;
 	if (!enabled) {
 		g_advanceCaptureFrame = AdvanceCaptureFrame();
@@ -124,7 +130,9 @@ static uint32_t ReadIndex(const void *inds, int indexType, int i) {
 	case GE_VTYPE_IDX_16BIT >> GE_VTYPE_IDX_SHIFT:
 		return ((const u16_le *)inds)[i];
 	case GE_VTYPE_IDX_32BIT >> GE_VTYPE_IDX_SHIFT:
-		return ((const u32_le *)inds)[i];
+		// PSP ignores the upper 16 bits (see GetIndexBounds); without the
+		// mask a stray upper bit sends the reader far out of bounds.
+		return ((const u32_le *)inds)[i] & 0xFFFF;
 	default:
 		return (uint32_t)i;
 	}
@@ -225,6 +233,9 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 
 	const int indexType = (vertTypeID & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT;
 	auto emitVertex = [&](int srcIndex) {
+		if (srcIndex < (int)lowerBound || srcIndex > (int)upperBound) {
+			srcIndex = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
+		}
 		reader.Goto(srcIndex - lowerBound);
 		float pos[3];
 		reader.ReadPosNonThrough(pos);

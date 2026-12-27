@@ -260,6 +260,8 @@ protected:
 	Draw::Buffer *advanceCaptureBuffer_ = nullptr;
 	size_t advanceCaptureBufferSize_ = 0;
 	bool advanceGBufferValid_ = false;
+	bool advanceReplayLogged_ = false;
+	std::vector<AdvanceCaptureVertex> advanceReplayVerts_;
 	int advanceBufferWidth_ = 0;
 	int advanceBufferHeight_ = 0;
 	bool advanceBuffersNeeded_ = false;

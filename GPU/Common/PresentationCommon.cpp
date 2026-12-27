@@ -421,7 +421,7 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 			break;
 		}
 	}
-	if (advanceBuffersNeeded_ && !CompileAdvancePipelines()) {
+	if (advanceBuffersNeeded_ && (!CompileAdvancePipelines() || !CompileAdvanceGBufferPipeline())) {
 		// Keep the chain running; sampler3/4 fall back to the source color.
 		ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
 		advanceBuffersNeeded_ = false;
@@ -781,6 +781,8 @@ void PresentationCommon::DestroyPostShader() {
 	advanceBuffersNeeded_ = false;
 	advanceBuffersValid_ = false;
 	advanceGBufferValid_ = false;
+	advanceReplayLogged_ = false;
+	advanceReplayVerts_.clear();
 	AdvanceCaptureSetEnabled(false);
 	postShaderInfo_.clear();
 	postShaderFBOUsage_.clear();
@@ -1112,9 +1114,34 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		}
 	}
 
-	// Upload captured vertices.
-	const size_t bufferSize = capture.verts.size() * sizeof(AdvanceCaptureVertex);
-	if (!advanceCaptureBuffer_ || advanceCaptureBufferSize_ < bufferSize) {
+	// Upload only the dominant target's vertices, contiguously, so each
+	// pass is a single Draw. This matters on Vulkan: thin3d's Draw copies
+	// the entire bound vertex buffer into the push pool on every call, so
+	// per-draw replay of a multi-MB buffer exhausts GPU memory in a frame.
+	// Per-draw GE scissor is dropped in the process (full-screen scissor);
+	// depth testing still resolves visibility.
+	advanceReplayVerts_.clear();
+	for (const AdvanceCaptureDraw &draw : capture.draws) {
+		if (draw.framebufAddr != dominantAddr) {
+			continue;
+		}
+		const size_t start = std::min<size_t>(draw.start, capture.verts.size());
+		const size_t count = std::min<size_t>(draw.count, capture.verts.size() - start);
+		advanceReplayVerts_.insert(advanceReplayVerts_.end(),
+			capture.verts.begin() + start, capture.verts.begin() + start + count);
+	}
+	if (advanceReplayVerts_.empty()) {
+		return false;
+	}
+	if (!advanceReplayLogged_) {
+		advanceReplayLogged_ = true;
+		INFO_LOG(Log::FrameBuf, "Advance G-buffer replay: %zu verts, %d draws, %dx%d",
+			advanceReplayVerts_.size(), capture.recordedDraws, w, h);
+	}
+	const size_t bufferSize = advanceReplayVerts_.size() * sizeof(AdvanceCaptureVertex);
+	// Vulkan Draw pushes the buffer's allocated size, not the used size,
+	// so shrink an oversized retained buffer too.
+	if (!advanceCaptureBuffer_ || advanceCaptureBufferSize_ < bufferSize || advanceCaptureBufferSize_ > bufferSize * 2) {
 		DoRelease(advanceCaptureBuffer_);
 		advanceCaptureBufferSize_ = bufferSize;
 		advanceCaptureBuffer_ = draw_->CreateBuffer(bufferSize, Draw::BufferUsageFlag::DYNAMIC | Draw::BufferUsageFlag::VERTEXDATA);
@@ -1122,7 +1149,7 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 			return false;
 		}
 	}
-	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)capture.verts.data(), 0, bufferSize, Draw::UPDATE_DISCARD);
+	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)advanceReplayVerts_.data(), 0, bufferSize, Draw::UPDATE_DISCARD);
 
 	ShaderInfo dummy{};
 	PostShaderUniforms uniforms;
@@ -1152,23 +1179,8 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		draw_->BindPipeline(advanceGBufferPipeline_);
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
-		for (const AdvanceCaptureDraw &draw : capture.draws) {
-			if (draw.framebufAddr != dominantAddr) {
-				continue;
-			}
-			// GE scissor, scaled from PSP pixels to the G-buffer size.
-			const float scaleX = (float)w / (float)draw.rtWidth;
-			const float scaleY = (float)h / (float)draw.rtHeight;
-			const int sx = std::max(0, (int)(draw.scissor[0] * scaleX));
-			const int sy = std::max(0, (int)(draw.scissor[1] * scaleY));
-			const int sw = std::min(w - sx, (int)((draw.scissor[2] - draw.scissor[0] + 1) * scaleX));
-			const int sh = std::min(h - sy, (int)((draw.scissor[3] - draw.scissor[1] + 1) * scaleY));
-			if (sw <= 0 || sh <= 0) {
-				continue;
-			}
-			draw_->SetScissorRect(sx, sy, sw, sh);
-			draw_->Draw((int)draw.count, (int)draw.start);
-		}
+		draw_->SetScissorRect(0, 0, w, h);
+		draw_->Draw((int)advanceReplayVerts_.size(), 0);
 	}
 	draw_->SetScissorRect(0, 0, w, h);
 	advanceGBufferValid_ = true;
