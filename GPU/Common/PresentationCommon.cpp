@@ -1211,10 +1211,11 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d dominant=%08x fallback=%s",
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d dominant=%08x fallback=%s",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
 			capture.verts.size(), capture.insideVerts,
+			capture.cameraHack ? 1 : 0, capture.noNormalVerts, capture.faceNormalTris,
 			capture.empty() ? 0 : capture.DominantFramebufAddr(),
 			gbufferOk ? "none" : "phase2a-display-depth");
 	}

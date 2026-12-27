@@ -54,6 +54,9 @@ struct AdvanceCaptureFrame {
 	int skippedNoDepth = 0;
 	int skippedBlended = 0;
 	int insideVerts = 0;
+	int noNormalVerts = 0;  // verts without a usable vertex normal (face normal filled in)
+	int faceNormalTris = 0;
+	bool cameraHack = false;  // 3D camera hacks changed the render matrices this frame
 	bool overflowed = false;
 
 	bool empty() const { return draws.empty() || verts.empty(); }

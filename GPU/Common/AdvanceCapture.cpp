@@ -211,8 +211,23 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	const bool hasNormal = reader.hasNormal();
 	const bool hasUV = reader.hasUV();
 
+	// Render with the same matrices the color pass uses. The 3D camera
+	// hacks (field of view, projection aspect ratio, camera offsets)
+	// only exist in GetRenderProjMatrix/GetRenderViewMatrix, not in the
+	// raw GE registers; using gstate.projMatrix/viewMatrix here made
+	// the G-buffer ignore the hack's squish/stretch while the color
+	// image followed it. Aspect cheats write the GE registers
+	// themselves, so they flow through both paths identically.
+	float viewTemp[12];
+	float projTemp[16];
+	const float *renderView = GetRenderViewMatrix(viewTemp);
+	const float *renderProj = GetRenderProjMatrix(projTemp);
+	if (gstate_c.cameraChanged) {
+		frame.cameraHack = true;
+	}
+
 	float nearZ = 0.0f, farZ = 0.0f;
-	const bool hasNearFar = ProjNearFar(gstate.projMatrix, &nearZ, &farZ);
+	const bool hasNearFar = ProjNearFar(renderProj, &nearZ, &farZ);
 	if (hasNearFar && frame.nearZ == 0.0f) {
 		frame.nearZ = nearZ;
 		frame.farZ = farZ;
@@ -241,7 +256,11 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	const float rtOffsetY = (float)gstate_c.curRTOffsetY;
 
 	const int indexType = (vertTypeID & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT;
-	auto emitVertex = [&](int srcIndex) {
+	// Returns true when the vertex carried a usable normal. viewPosOut
+	// gets the view-space position so emitTri can derive a face normal
+	// for geometry without vertex normals (most world geometry in
+	// baked-lighting games; only entities tend to carry normals).
+	auto emitVertex = [&](int srcIndex, float viewPosOut[3]) -> bool {
 		if (srcIndex < (int)lowerBound || srcIndex > (int)upperBound) {
 			srcIndex = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
 		}
@@ -250,10 +269,13 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		reader.ReadPosNonThrough(pos);
 		float world[3], view[3];
 		Transform43(world, pos, gstate.worldMatrix, 1.0f);
-		Transform43(view, world, gstate.viewMatrix, 1.0f);
+		Transform43(view, world, renderView, 1.0f);
+		viewPosOut[0] = view[0];
+		viewPosOut[1] = view[1];
+		viewPosOut[2] = view[2];
 
 		// Projection (column-major 4x4).
-		const float *p = gstate.projMatrix;
+		const float *p = renderProj;
 		float clip[4];
 		for (int i = 0; i < 4; i++) {
 			clip[i] = p[i] * view[0] + p[4 + i] * view[1] + p[8 + i] * view[2] + p[12 + i];
@@ -288,21 +310,26 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		}
 
 		float viewNormal[3] = {0.0f, 0.0f, 1.0f};
+		bool validNormal = false;
 		if (hasNormal) {
 			float nrm[3], worldNrm[3];
 			reader.ReadNrm(nrm);
 			Transform43(worldNrm, nrm, gstate.worldMatrix, 0.0f);
-			Transform43(viewNormal, worldNrm, gstate.viewMatrix, 0.0f);
+			Transform43(viewNormal, worldNrm, renderView, 0.0f);
 			const float len = std::sqrt(viewNormal[0] * viewNormal[0] + viewNormal[1] * viewNormal[1] + viewNormal[2] * viewNormal[2]);
 			if (len > 0.0001f) {
 				viewNormal[0] /= len;
 				viewNormal[1] /= len;
 				viewNormal[2] /= len;
+				validNormal = true;
 			} else {
 				viewNormal[0] = 0.0f;
 				viewNormal[1] = 0.0f;
 				viewNormal[2] = 1.0f;
 			}
+		}
+		if (!validNormal) {
+			frame.noNormalVerts++;
 		}
 
 		float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -343,6 +370,57 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 			frame.insideVerts++;
 		}
 		frame.verts.push_back(v);
+		return validNormal;
+	};
+
+	// Emit one triangle, filling any missing vertex normals with the
+	// geometric face normal (view space, oriented toward the camera).
+	// Smooth entity normals are kept untouched.
+	auto emitTri = [&](int i0, int i1, int i2) {
+		float vp[3][3];
+		const size_t base = frame.verts.size();
+		const bool valid[3] = {
+			emitVertex(i0, vp[0]),
+			emitVertex(i1, vp[1]),
+			emitVertex(i2, vp[2]),
+		};
+		if (valid[0] && valid[1] && valid[2]) {
+			return;
+		}
+		const float e1[3] = {vp[1][0] - vp[0][0], vp[1][1] - vp[0][1], vp[1][2] - vp[0][2]};
+		const float e2[3] = {vp[2][0] - vp[0][0], vp[2][1] - vp[0][1], vp[2][2] - vp[0][2]};
+		float n[3] = {
+			e1[1] * e2[2] - e1[2] * e2[1],
+			e1[2] * e2[0] - e1[0] * e2[2],
+			e1[0] * e2[1] - e1[1] * e2[0],
+		};
+		const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		if (len <= 0.000001f) {
+			return;  // Degenerate; keep the facing placeholder.
+		}
+		n[0] /= len;
+		n[1] /= len;
+		n[2] /= len;
+		// Camera sits at the view-space origin: flip so the normal
+		// faces it, regardless of the game's winding convention.
+		const float centroid[3] = {
+			(vp[0][0] + vp[1][0] + vp[2][0]) / 3.0f,
+			(vp[0][1] + vp[1][1] + vp[2][1]) / 3.0f,
+			(vp[0][2] + vp[1][2] + vp[2][2]) / 3.0f,
+		};
+		if (n[0] * centroid[0] + n[1] * centroid[1] + n[2] * centroid[2] > 0.0f) {
+			n[0] = -n[0];
+			n[1] = -n[1];
+			n[2] = -n[2];
+		}
+		frame.faceNormalTris++;
+		for (int i = 0; i < 3; i++) {
+			if (!valid[i]) {
+				frame.verts[base + i].normal[0] = n[0];
+				frame.verts[base + i].normal[1] = n[1];
+				frame.verts[base + i].normal[2] = n[2];
+			}
+		}
 	};
 
 	AdvanceCaptureDraw draw;
@@ -360,27 +438,21 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 		return (int)ReadIndex(inds, indexType, i);
 	};
 	if (prim == GE_PRIM_TRIANGLES) {
-		for (int i = 0; i < triVerts; i++) {
-			emitVertex(srcIndex(i));
+		for (int i = 0; i < triVerts; i += 3) {
+			emitTri(srcIndex(i), srcIndex(i + 1), srcIndex(i + 2));
 		}
 	} else if (prim == GE_PRIM_TRIANGLE_STRIP) {
 		for (int i = 2; i < vertexCount; i++) {
 			// Keep winding consistent across the strip.
 			if ((i & 1) == 0) {
-				emitVertex(srcIndex(i - 2));
-				emitVertex(srcIndex(i - 1));
-				emitVertex(srcIndex(i));
+				emitTri(srcIndex(i - 2), srcIndex(i - 1), srcIndex(i));
 			} else {
-				emitVertex(srcIndex(i - 1));
-				emitVertex(srcIndex(i - 2));
-				emitVertex(srcIndex(i));
+				emitTri(srcIndex(i - 1), srcIndex(i - 2), srcIndex(i));
 			}
 		}
 	} else {  // GE_PRIM_TRIANGLE_FAN
 		for (int i = 2; i < vertexCount; i++) {
-			emitVertex(srcIndex(0));
-			emitVertex(srcIndex(i - 1));
-			emitVertex(srcIndex(i));
+			emitTri(srcIndex(0), srcIndex(i - 1), srcIndex(i));
 		}
 	}
 	(void)clockwise;  // Replay does not cull; depth resolves visibility.
