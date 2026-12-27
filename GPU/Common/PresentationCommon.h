@@ -215,9 +215,7 @@ protected:
 	bool CompileAdvancePipelines();
 	void PrepareAdvanceBuffers(int vertsOffset);
 	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);
-	static bool ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo) {
-		return shaderInfo && (shaderInfo->advance || shaderInfo->requiresDepth || shaderInfo->requiresNormal);
-	}
+	static bool ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo);
 
 	bool PrepareOverlayTexture(const OverlayLayout &layout);
 	void DrawOverlay(const OverlayLayout &layout, const OutputParams &output);

@@ -912,6 +912,10 @@ void main() {
 }
 )";
 
+bool PresentationCommon::ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo) {
+	return shaderInfo && (shaderInfo->advance || shaderInfo->requiresDepth || shaderInfo->requiresNormal);
+}
+
 bool PresentationCommon::CompileAdvancePipelines() {
 	if (advanceDepthPipeline_ && advanceNormalPipeline_) {
 		return true;
