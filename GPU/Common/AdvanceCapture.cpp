@@ -5,6 +5,7 @@
 // the Free Software Foundation, version 2.0 or later versions.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -48,6 +49,7 @@ static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	frame.depthAutoFar = 1.0f;
 	memset(frame.depthHist, 0, sizeof(frame.depthHist));
 	frame.culledTris = 0;
+	frame.extendedPrims = 0;
 	frame.recordedDraws = 0;
 	frame.skippedDraws = 0;
 	frame.skippedThroughOrClear = 0;
@@ -756,6 +758,11 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// gets the view-space position so emitTri can derive a face normal
 	// for geometry without vertex normals (most world geometry in
 	// baked-lighting games; only entities tend to carry normals).
+	// Draw-order depth bias: later draws win exact/near depth ties
+	// deterministically (decals/roads layered on ground), instead
+	// of the winner flipping with subpixel sampling in motion.
+	// One D24 step per recorded draw, capped.
+	const float depthBias = std::min(frame.recordedDraws, 2000) * 6.0e-8f;
 	auto emitVertex = [&](int srcIndex, float viewPosOut[3]) -> bool {
 		if (srcIndex < (int)lowerBound || srcIndex > (int)upperBound) {
 			srcIndex = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
@@ -840,7 +847,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		AdvanceCaptureVertex v{};
 		v.clip[0] = ndcX * w;
 		v.clip[1] = ndcY * w;
-		v.clip[2] = rawDepth * w;
+		v.clip[2] = std::max(0.0f, rawDepth - depthBias) * w;
 		v.clip[3] = w;
 		v.normal[0] = viewNormal[0];
 		v.normal[1] = viewNormal[1];
@@ -963,8 +970,29 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// vertex behind the camera (w <= 0) are kept; their screen area
 	// is meaningless before clipping.
 	const bool cullEnabled = gstate.isCullEnabled();
-	const GECullMode cullMode = gstate.getCullMode();
-	(void)clockwise;  // Batch-relative winding flag, not absolute facing.
+	// Effective cull mode for this prim. Inside a joined batch,
+	// GE_CMD_CULL only updates a local in GPUCommonHW, not
+	// gstate, so gstate.getCullMode() still holds the batch's
+	// first mode and "clockwise" says whether this prim's mode
+	// matches it. Reading gstate alone kept/dropped the wrong
+	// faces for prims after a cull flip inside the batch.
+	const GECullMode cullMode = clockwise ? gstate.getCullMode()
+		: (gstate.getCullMode() == GE_CULL_CCW ? GE_CULL_CW : GE_CULL_CCW);
+	// Smooth face normals: accumulate area-weighted face normals
+	// per source vertex within this prim and patch the emitted
+	// verts afterwards. Flat per-triangle normals made world
+	// geometry a mosaic of facets whose edges shimmered in
+	// motion; shared-vertex smoothing is far more stable (hard
+	// edges round off, acceptable for a normal buffer).
+	struct SmoothPatch { size_t vertPos; int srcSlot; };
+	static thread_local std::vector<SmoothPatch> smoothPatches;
+	static thread_local std::vector<std::array<float, 3>> smoothAccum;
+	static thread_local std::vector<int> smoothTouched;
+	smoothPatches.clear();
+	smoothTouched.clear();
+	if ((int)smoothAccum.size() < decodeCount) {
+		smoothAccum.resize(decodeCount, {0.0f, 0.0f, 0.0f});
+	}
 	auto emitTri = [&](int i0, int i1, int i2) {
 		float vp[3][3];
 		const size_t base = compact ? frame.vertsCompact.size() : frame.verts.size();
@@ -1016,9 +1044,8 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		if (len <= 0.000001f) {
 			return;  // Degenerate; keep the facing placeholder.
 		}
-		n[0] /= len;
-		n[1] /= len;
-		n[2] /= len;
+		// Keep n unnormalized: its length is twice the triangle
+		// area, which weights the smooth accumulation below.
 		{
 			// Orient toward the camera deterministically from the
 			// screen winding. The previous sign came from the
@@ -1046,12 +1073,19 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			}
 		}
 		frame.faceNormalTris++;
+		const int srcIdx[3] = {i0, i1, i2};
 		for (int i = 0; i < 3; i++) {
 			if (!valid[i]) {
-				float *dst = compact ? frame.vertsCompact[base + i].normal : frame.verts[base + i].normal;
-				dst[0] = n[0];
-				dst[1] = n[1];
-				dst[2] = n[2];
+				const int clamped = std::max((int)lowerBound, std::min((int)upperBound, srcIdx[i]));
+				const int slot = clamped - lowerBound;
+				auto &acc = smoothAccum[slot];
+				if (acc[0] == 0.0f && acc[1] == 0.0f && acc[2] == 0.0f) {
+					smoothTouched.push_back(slot);
+				}
+				acc[0] += n[0];
+				acc[1] += n[1];
+				acc[2] += n[2];
+				smoothPatches.push_back({base + (size_t)i, slot});
 			}
 		}
 	};
@@ -1094,6 +1128,29 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// Backfaces were culled per-triangle in emitTri; replay itself
 	// still draws with no culling, depth resolves the rest.
 
+	// Apply smoothed face normals, then reset the accumulator.
+	for (int slot : smoothTouched) {
+		auto &acc = smoothAccum[slot];
+		const float len = std::sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+		if (len > 0.000001f) {
+			acc[0] /= len;
+			acc[1] /= len;
+			acc[2] /= len;
+		} else {
+			acc = {0.0f, 0.0f, 1.0f};
+		}
+	}
+	for (const SmoothPatch &patch : smoothPatches) {
+		const auto &acc = smoothAccum[patch.srcSlot];
+		float *dst = compact ? frame.vertsCompact[patch.vertPos].normal : frame.verts[patch.vertPos].normal;
+		dst[0] = acc[0];
+		dst[1] = acc[1];
+		dst[2] = acc[2];
+	}
+	for (int slot : smoothTouched) {
+		smoothAccum[slot] = {0.0f, 0.0f, 0.0f};
+	}
+
 	draw.count = (uint32_t)(compact ? frame.vertsCompact.size() : frame.verts.size()) - draw.start;
 	if (draw.count > 0) {
 		frame.draws.push_back(draw);
@@ -1102,9 +1159,13 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 }
 
 void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
-	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise) {
+	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise,
+	bool extended) {
 	if (!g_advanceCaptureEnabled) {
 		return;
+	}
+	if (extended) {
+		g_recordingFrame.extendedPrims++;
 	}
 	const uint64_t startTicks = time_now_fast_ticks();
 	AdvanceCaptureRecordPrimImpl(verts, inds, prim, vertexCount, dec, vertTypeID, clockwise);

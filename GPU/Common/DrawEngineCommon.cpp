@@ -1416,6 +1416,17 @@ int DrawEngineCommon::ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *
 			break;
 		}
 		expandedVertsInDrawCalls_ += expanded;
+		// Advance shaders: extended prims never pass through
+		// SubmitPrim, so capture must record them here or only the
+		// first prim of each consecutive run reaches the G-buffer.
+		// Which prims get extended depends on batch boundaries
+		// (stall position, buffer limits), which shift frame to
+		// frame in motion, so the missing geometry popped in and
+		// out of both depth and normal buffers (flicker).
+		if (isTriangle && AdvanceCaptureEnabled()) {
+			const void *primVerts = (const u8 *)dv.verts + (size_t)offset * dec->VertexSize();
+			AdvanceCaptureRecordPrim(primVerts, nullptr, newPrim, vertexCount, dec, vertTypeID, clockwise, true);
+		}
 		DeferredInds &di = drawInds_[numDrawInds++];
 		di.indexType = 0;
 		di.prim = newPrim;

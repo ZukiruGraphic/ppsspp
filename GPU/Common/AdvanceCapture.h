@@ -102,6 +102,7 @@ struct AdvanceCaptureFrame {
 	float depthAutoFar = 1.0f;
 	uint32_t depthHist[64] = {};
 	int culledTris = 0;  // backfaces dropped by GE cull state at capture
+	int extendedPrims = 0;  // prims captured via ExtendNonIndexedPrim (never reach SubmitPrim)
 	int recordedDraws = 0;
 	int skippedDraws = 0;
 	int skippedThroughOrClear = 0;
@@ -149,6 +150,7 @@ void AdvanceCaptureFlip();
 // Called from DrawEngineCommon::SubmitPrim for every submitted prim.
 // Classification (through/clear/blended/HUD-ish) happens inside.
 void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
-	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise);
+	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise,
+	bool extended = false);
 
 const AdvanceCaptureFrame &AdvanceCaptureGetFrame();

@@ -1569,7 +1569,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 		const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d autorange=%.3f..%.3f",
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d autorange=%.3f..%.3f",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
 			capture.vertCount(), capture.insideVerts,
@@ -1581,7 +1581,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 			captureMs, advanceReplayMs_,
 			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
 			capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId,
-			capture.culledTris, capture.depthAutoNear, capture.depthAutoFar);
+			capture.culledTris, capture.extendedPrims, capture.depthAutoNear, capture.depthAutoFar);
 	}
 	if (gbufferOk) {
 		return;
