@@ -44,6 +44,10 @@ static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	frame.alphaTextures.clear();
 	frame.nearZ = 0.0f;
 	frame.farZ = 0.0f;
+	frame.depthAutoNear = 0.0f;
+	frame.depthAutoFar = 1.0f;
+	memset(frame.depthHist, 0, sizeof(frame.depthHist));
+	frame.culledTris = 0;
 	frame.recordedDraws = 0;
 	frame.skippedDraws = 0;
 	frame.skippedThroughOrClear = 0;
@@ -110,6 +114,43 @@ void AdvanceCaptureBeginFrame() {
 void AdvanceCaptureFlip() {
 	if (!g_advanceCaptureEnabled) {
 		return;
+	}
+	// Auto depth range from the recording's linear-depth histogram:
+	// 2nd..98th percentile of inside verts, widened to at least 0.05,
+	// then smoothed against the previous presented range so the
+	// depth view doesn't pump as geometry enters/leaves.
+	{
+		uint64_t total = 0;
+		for (uint32_t c : g_recordingFrame.depthHist) {
+			total += c;
+		}
+		if (total > 100) {
+			auto percentile = [&](double q) {
+				const uint64_t target = (uint64_t)(total * q);
+				uint64_t acc = 0;
+				for (int i = 0; i < 64; i++) {
+					acc += g_recordingFrame.depthHist[i];
+					if (acc > target) {
+						return (i + 0.5f) / 64.0f;
+					}
+				}
+				return 1.0f;
+			};
+			float lo = percentile(0.02);
+			float hi = percentile(0.98);
+			if (hi - lo < 0.05f) {
+				const float mid = (lo + hi) * 0.5f;
+				lo = std::max(0.0f, mid - 0.025f);
+				hi = std::min(1.0f, mid + 0.025f);
+			}
+			if (g_presentedFrame.depthAutoFar > g_presentedFrame.depthAutoNear &&
+					g_presentedFrame.frameId != 0) {
+				lo = g_presentedFrame.depthAutoNear * 0.8f + lo * 0.2f;
+				hi = g_presentedFrame.depthAutoFar * 0.8f + hi * 0.2f;
+			}
+			g_recordingFrame.depthAutoNear = lo;
+			g_recordingFrame.depthAutoFar = hi;
+		}
 	}
 	// Swap capacities along with contents so neither side reallocs.
 	std::swap(g_recordingFrame, g_presentedFrame);
@@ -823,6 +864,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		v.uv[1] = uv[1];
 		if (w > 0.0f && ndcX >= -1.0f && ndcX <= 1.0f && ndcY >= -1.0f && ndcY <= 1.0f) {
 			frame.insideVerts++;
+			frame.depthHist[std::min(63, (int)(linearDepth * 64.0f))]++;
 		}
 		if (compact) {
 			AdvanceCaptureVertexCompact cv;
@@ -911,6 +953,18 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// Emit one triangle, filling any missing vertex normals with the
 	// geometric face normal (view space, oriented toward the camera).
 	// Smooth entity normals are kept untouched.
+	// Backfaces are culled here by the GE cull state: replay draws
+	// with no culling and LESS_EQUAL, so the underside/back faces of
+	// world geometry z-fought the front faces and large areas flipped
+	// hue between frames in motion. Keep rules mirror the software
+	// rasterizer (BinManager::AddTriangle + TransformUnit::SendTriangle):
+	// in screen space (x right, y down) GE_CULL_CCW keeps signed
+	// area > 0 and GE_CULL_CW keeps signed area < 0. Triangles with a
+	// vertex behind the camera (w <= 0) are kept; their screen area
+	// is meaningless before clipping.
+	const bool cullEnabled = gstate.isCullEnabled();
+	const GECullMode cullMode = gstate.getCullMode();
+	(void)clockwise;  // Batch-relative winding flag, not absolute facing.
 	auto emitTri = [&](int i0, int i1, int i2) {
 		float vp[3][3];
 		const size_t base = compact ? frame.vertsCompact.size() : frame.verts.size();
@@ -919,6 +973,35 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			emitVertexCached(i1, vp[1]),
 			emitVertexCached(i2, vp[2]),
 		};
+		// Screen-space signed area from the emitted clip positions
+		// (NDC x right, y down, same orientation as PSP screen).
+		float area2 = 0.0f;
+		bool allFrontW = true;
+		{
+			float ndc[3][2];
+			for (int i = 0; i < 3; i++) {
+				const float *clip = compact ? frame.vertsCompact[base + i].clip : frame.verts[base + i].clip;
+				if (clip[3] <= 0.0f) {
+					allFrontW = false;
+				}
+				const float invW = clip[3] != 0.0f ? 1.0f / clip[3] : 0.0f;
+				ndc[i][0] = clip[0] * invW;
+				ndc[i][1] = clip[1] * invW;
+			}
+			area2 = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1]) -
+				(ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
+		}
+		if (cullEnabled && allFrontW &&
+				((cullMode == GE_CULL_CCW && area2 <= 0.0f) ||
+				 (cullMode == GE_CULL_CW && area2 >= 0.0f))) {
+			if (compact) {
+				frame.vertsCompact.resize(base);
+			} else {
+				frame.verts.resize(base);
+			}
+			frame.culledTris++;
+			return;
+		}
 		if (!needNormal || (valid[0] && valid[1] && valid[2])) {
 			return;
 		}
@@ -936,28 +1019,27 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		n[0] /= len;
 		n[1] /= len;
 		n[2] /= len;
-		if (gstate.isCullEnabled()) {
-			// Winding-stable orientation: front faces are clockwise
-			// on screen (y down) when clockwise is set, which makes
-			// cross(e1,e2) face the camera in view space; reversed
-			// cull mode flips it. The view-dependent flip below
-			// changes sign as a triangle rotates edge-on, so its
-			// normal color flickers between opposites in motion.
-			if (!clockwise) {
-				n[0] = -n[0];
-				n[1] = -n[1];
-				n[2] = -n[2];
-			}
-		} else {
-			// Double-sided geometry (foliage etc.): camera sits at
-			// the view-space origin, flip so the normal faces it
-			// regardless of the game's winding convention.
-			const float centroid[3] = {
-				(vp[0][0] + vp[1][0] + vp[2][0]) / 3.0f,
-				(vp[0][1] + vp[1][1] + vp[2][1]) / 3.0f,
-				(vp[0][2] + vp[1][2] + vp[2][2]) / 3.0f,
-			};
-			if (n[0] * centroid[0] + n[1] * centroid[1] + n[2] * centroid[2] > 0.0f) {
+		{
+			// Orient toward the camera deterministically from the
+			// screen winding. The previous sign came from the
+			// SubmitPrim "clockwise" flag, which is only relative to
+			// the cull mode of the first prim in a joined batch
+			// (GPUCommonHW), so the same geometry flipped normal
+			// sign between frames as batch grouping changed: large
+			// ground areas alternated green/purple in motion.
+			// cross(e1,e2) faces the camera (+Z view) exactly when
+			// the view-space xy area is positive; screen area sign
+			// relates through the viewport scale signs and the proj
+			// xy determinant. For double-sided geometry the screen
+			// area sign flips with the visible side, so this also
+			// faces the camera from either side, and it only changes
+			// when the triangle itself flips facing (then it is a
+			// backface and culled above when culling is on).
+			const float projDet = renderProj[0] * renderProj[5] - renderProj[4] * renderProj[1];
+			const float sign = (area2 >= 0.0f ? 1.0f : -1.0f) *
+				(vpScaleX * vpScaleY >= 0.0f ? 1.0f : -1.0f) *
+				(projDet >= 0.0f ? 1.0f : -1.0f);
+			if (sign < 0.0f) {
 				n[0] = -n[0];
 				n[1] = -n[1];
 				n[2] = -n[2];
@@ -1009,8 +1091,8 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			emitTri(srcIndex(0), srcIndex(i - 1), srcIndex(i));
 		}
 	}
-	// Replay does not cull; depth resolves visibility. clockwise is
-	// used for face-normal orientation above.
+	// Backfaces were culled per-triangle in emitTri; replay itself
+	// still draws with no culling, depth resolves the rest.
 
 	draw.count = (uint32_t)(compact ? frame.vertsCompact.size() : frame.verts.size()) - draw.start;
 	if (draw.count > 0) {

@@ -93,6 +93,15 @@ struct AdvanceCaptureFrame {
 	std::vector<std::shared_ptr<const AdvanceAlphaTexture>> alphaTextures;
 	float nearZ = 0.0f;
 	float farZ = 0.0f;
+	// Auto depth range in sampler3.r units (percentiles of captured
+	// inside verts, temporally smoothed at flip). Games with a tight
+	// far plane put almost the whole scene at .r 0.8..1, so a fixed
+	// 0..1 depth view washes out white; test shaders normalize by
+	// this range when their Near/Far sliders are at defaults.
+	float depthAutoNear = 0.0f;
+	float depthAutoFar = 1.0f;
+	uint32_t depthHist[64] = {};
+	int culledTris = 0;  // backfaces dropped by GE cull state at capture
 	int recordedDraws = 0;
 	int skippedDraws = 0;
 	int skippedThroughOrClear = 0;

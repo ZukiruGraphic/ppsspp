@@ -67,9 +67,12 @@ Uniforms: `u_texelDelta`, `u_pixelDelta`, `u_time`, `u_timeDelta`,
 `u_setting` (settings 1-4), `u_setting2` (settings 5-8), `u_depthParams`,
 `u_video`, `u_vr`. Declare the ones you use, e.g. `uniform vec4 u_setting2;`.
 
-`u_depthParams` is `(near, far, far/near, normalStrength)`. With GE
-capture these are the game's actual projection near/far; in the fallback
-path they are the assumed `(1, 100, 100, 6)`.
+`u_depthParams` is `(near, far, autoNear, autoFar)`. With GE capture
+near/far are the game's actual projection near/far, and autoNear/autoFar
+are the captured scene's depth range in `sampler3.r` units (percentiles
+of captured vertices, temporally smoothed), for normalizing depth views
+when a tight far plane compresses the scene near 1. In the fallback
+path they are the assumed `(1, 100, 0, 1)`.
 
 ## Phase 2b GE capture: what the data really is
 

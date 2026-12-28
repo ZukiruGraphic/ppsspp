@@ -321,13 +321,17 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	if (advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
 		uniforms->depthParams[0] = capture.nearZ;
 		uniforms->depthParams[1] = capture.farZ;
-		uniforms->depthParams[2] = capture.farZ / capture.nearZ;
+		// Auto depth range in sampler3.r units (see AdvanceCapture):
+		// shaders can normalize by this instead of fixed 0..1 when
+		// the game's far plane compresses the scene near 1.
+		uniforms->depthParams[2] = capture.depthAutoNear;
+		uniforms->depthParams[3] = capture.depthAutoFar;
 	} else {
 		uniforms->depthParams[0] = 1.0f;    // assumed near
 		uniforms->depthParams[1] = 100.0f;  // assumed far
-		uniforms->depthParams[2] = 100.0f;  // far / near
+		uniforms->depthParams[2] = 0.0f;    // auto range: full
+		uniforms->depthParams[3] = 1.0f;
 	}
-	uniforms->depthParams[3] = 6.0f;    // screen-space normal strength
 }
 
 static std::string ReadShaderSrc(const Path &filename) {
@@ -971,7 +975,7 @@ void main() {
 	float dy = linDepth(uv + vec2(0.0, u_texelDelta.y)) - linDepth(uv - vec2(0.0, u_texelDelta.y));
 	// Depth grows away from the camera. The y sign follows texture space;
 	// backends with flipped presentation may show green inverted.
-	vec3 n = normalize(vec3(-dx * u_depthParams.w, dy * u_depthParams.w, 1.0));
+	vec3 n = normalize(vec3(-dx * 6.0, dy * 6.0, 1.0));
 	gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
 }
 )";
@@ -1565,7 +1569,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	if ((advanceLogCounter_++ % 120) == 0) {
 		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 		const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu",
+		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d autorange=%.3f..%.3f",
 			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
 			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
 			capture.vertCount(), capture.insideVerts,
@@ -1576,7 +1580,8 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 			advanceNeeds_, advancePassCount_, advanceBufferScale_, w, h,
 			captureMs, advanceReplayMs_,
 			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
-			capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId);
+			capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId,
+			capture.culledTris, capture.depthAutoNear, capture.depthAutoFar);
 	}
 	if (gbufferOk) {
 		return;
