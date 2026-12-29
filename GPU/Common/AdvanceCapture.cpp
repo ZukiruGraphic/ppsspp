@@ -246,17 +246,31 @@ static float Clamp01(float v) {
 // plane (clipZ/w = -1 at distance near) and far plane (clipZ/w = 1)
 // give near = b/(a-1), far = b/(a+1). Returns false for projections
 // that don't fit (orthographic, mirrored, degenerate).
+// PSP games commonly use an infinite far plane (a == -1 exactly, e.g.
+// Monster Hunter proj[10] = -1, proj[14] = -60, near = 30): far is then
+// reported as near * 256, the range the log depth encoding covers.
 static bool ProjNearFar(const float proj[16], float *nearZ, float *farZ) {
 	const float a = proj[10];
 	const float b = proj[14];
 	const float c = proj[11];
-	if (std::fabs(c + 1.0f) > 0.01f || std::fabs(a - 1.0f) < 0.0001f || std::fabs(a + 1.0f) < 0.0001f) {
+	if (std::fabs(c + 1.0f) > 0.01f || std::fabs(a - 1.0f) < 0.0001f) {
 		return false;
 	}
 	const float n = b / (a - 1.0f);
-	const float f = b / (a + 1.0f);
-	if (!(n > 0.0f) || !(f > n) || !std::isfinite(n) || !std::isfinite(f)) {
+	if (!(n > 0.0f) || !std::isfinite(n)) {
 		return false;
+	}
+	float f;
+	if (std::fabs(a + 1.0f) < 0.0001f) {
+		f = n * 256.0f;
+	} else {
+		f = b / (a + 1.0f);
+		if (!(f > n) || !std::isfinite(f)) {
+			return false;
+		}
+		// Cap the encoding range at near * 256 so log depth keeps
+		// useful precision in an RGBA8 texture.
+		f = std::min(f, n * 256.0f);
 	}
 	*nearZ = n;
 	*farZ = f;
@@ -952,10 +966,14 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		const float viewDist = p[11] < 0.0f ? -view[2] : view[2];
 		float linearDepth;
 		if (hasNearFar) {
-			// Unclamped: clamping per-vertex breaks interpolation
-			// across the near plane (behind-camera verts pinned to
-			// 0). Consumers clamp; the histogram filters extremes.
-			linearDepth = (viewDist - nearZ) / (farZ - nearZ);
+			// Log-encoded depth: log(dist/near) / log(256), the
+			// same encoding the presentation depth pass writes.
+			// Linear normalized depth in an RGBA8 texture quantizes
+			// a whole village into the first few codes when the far
+			// plane is infinite/tight. Unclamped: clamping
+			// per-vertex breaks interpolation across the near plane.
+			// Consumers clamp; the histogram filters extremes.
+			linearDepth = std::log(std::max(viewDist, nearZ * 0.001f) / nearZ) / std::log(256.0f);
 		} else {
 			// No usable near/far (orthographic/custom proj): fall back
 			// to raw depth so the buffer still shows structure.

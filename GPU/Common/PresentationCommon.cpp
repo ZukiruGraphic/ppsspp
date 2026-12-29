@@ -336,7 +336,7 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 		uniforms->depthParams[3] = 1.0f;
 	} else {
 		uniforms->depthParams[0] = 1.0f;    // assumed near
-		uniforms->depthParams[1] = 100.0f;  // assumed far
+		uniforms->depthParams[1] = 256.0f;  // assumed far (log range)
 		uniforms->depthParams[2] = 0.0f;    // auto range: full
 		uniforms->depthParams[3] = 1.0f;
 	}
@@ -978,13 +978,18 @@ void main() {
 	// dist = near*far / (far - raw*(far-near)), raw 0 = near plane,
 	// raw 1 = far plane / cleared sky.
 	float dist = nearZ * farZ / max(farZ - raw * (farZ - nearZ), 0.0001);
-	float lin = clamp((dist - nearZ) / max(farZ - nearZ, 0.0001), 0.0, 1.0);
-	// .r linear view depth 0..1, .g raw, .b perceptual display depth:
-	// linear depth compresses most of a scene into the top of the
-	// range (tight far plane), so a plain grayscale view washes out
-	// white; pow(lin, 4) spreads that band back over the gradient
-	// while sky (lin 1) stays white.
-	gl_FragColor = vec4(lin, raw, pow(lin, 4.0), 1.0);
+	// .r log-encoded view depth: log(dist/near) / log(256), .g raw,
+	// .b the same log depth for display. Linear normalized depth
+	// does not survive an RGBA8 texture when the far plane is
+	// infinite (a == -1, common on PSP) or tight: the whole scene
+	// quantizes into the first few codes and the depth view is
+	// black, or into the last few and it washes out white. Log
+	// depth spreads near..near*256 evenly; sky (raw 1) is 1.
+	float logd = clamp(log(max(dist, nearZ) / nearZ) / log(256.0), 0.0, 1.0);
+	// Alpha packs the sub-code fraction of logd: RGBA8 alone
+	// quantizes depth so coarsely that reconstructed normals are
+	// flat facing blue with speckles. logd ~= .r + .a / 255.
+	gl_FragColor = vec4(logd, raw, pow(logd, 1.8), fract(logd * 255.0));
 }
 )";
 
@@ -997,10 +1002,13 @@ uniform sampler2D sampler0;
 uniform vec2 u_texelDelta;
 uniform vec4 u_depthParams;
 varying vec2 v_texcoord0;
-// sampler0 is the linearized depth texture (.r 0 near .. 1 far).
+// sampler0 is the log-encoded depth texture
+// (.r = log(dist/near) / log(256), 0 near .. 1 at near*256).
 float viewDist(vec2 uv) {
-	float lin = texture2D(sampler0, uv).r;
-	return u_depthParams.x + lin * (u_depthParams.y - u_depthParams.x);
+	vec4 d = texture2D(sampler0, uv);
+	// .a is the packed sub-code fraction (see depth pass).
+	float logd = d.r + d.a / 255.0;
+	return u_depthParams.x * pow(256.0, logd);
 }
 // Approximate view-space position. The exact projection is not
 // available at presentation; a nominal 60 degree vertical FOV and
@@ -1019,10 +1027,13 @@ void main() {
 	// Edge-aware tangents: per axis take the neighbor whose depth
 	// is closer to the center, so silhouettes don't smear a halo
 	// normal across the background/foreground boundary.
-	vec2 uvR = uv + vec2(u_texelDelta.x, 0.0);
-	vec2 uvL = uv - vec2(u_texelDelta.x, 0.0);
-	vec2 uvD = uv + vec2(0.0, u_texelDelta.y);
-	vec2 uvU = uv - vec2(0.0, u_texelDelta.y);
+	// Step a couple of texels so the gradient spans enough depth
+	// change to beat the packed encoding's remaining quantization.
+	vec2 step = u_texelDelta * 2.0;
+	vec2 uvR = uv + vec2(step.x, 0.0);
+	vec2 uvL = uv - vec2(step.x, 0.0);
+	vec2 uvD = uv + vec2(0.0, step.y);
+	vec2 uvU = uv - vec2(0.0, step.y);
 	float dR = viewDist(uvR);
 	float dL = viewDist(uvL);
 	float dD = viewDist(uvD);
@@ -1043,8 +1054,12 @@ bool PresentationCommon::ShaderNeedsAdvanceBuffers(const ShaderInfo *shaderInfo)
 }
 
 bool PresentationCommon::CompileAdvancePipelines() {
-	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
 	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
+	// The normal pass reads the depth buffer, so a normal-only chain
+	// still needs the depth pipeline (and PrepareAdvanceBuffersImpl
+	// bails without it, silently binding the source color as the
+	// normal).
+	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0 || needNormal;
 	if ((!needDepth || advanceDepthPipeline_) && (!needNormal || advanceNormalPipeline_)) {
 		return true;
 	}
@@ -1157,9 +1172,10 @@ void main() {
 		discard;
 	}
 	if (u_setting.x < 0.5) {
-		// Depth: .r linear view depth, .g raw depth, .b perceptual
-		// display depth (same contract as presentation mode).
-		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, pow(clamp(v_texcoord0.w, 0.0, 1.0), 4.0), 1.0);
+		// Depth: .r log-encoded view depth, .g raw depth, .b the
+		// same log depth for display (same contract as
+		// presentation mode).
+		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, pow(clamp(v_texcoord0.w, 0.0, 1.0), 1.8), fract(clamp(v_texcoord0.w, 0.0, 1.0) * 255.0));
 	} else if (u_setting.x < 1.5) {
 		vec3 n = v_texcoord0.xyz;
 		float len = length(n);
@@ -1725,6 +1741,9 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	draw_->SetViewport(viewport);
 	draw_->SetScissorRect(0, 0, w, h);
 	draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 0, Draw::Aspect::COLOR_BIT, 0);
+	// Nearest: the packed alpha fraction must decode per texel;
+	// linear filtering interpolates across fraction wrap points
+	// and stripes the normal.
 	draw_->BindSamplerStates(0, 1, &samplerNearest_);
 	draw_->BindPipeline(advanceNormalPipeline_);
 	draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));

@@ -59,7 +59,7 @@ post shader settings.
 | `sampler0` | chain input (previous pass output) |
 | `sampler1` | original frame color |
 | `sampler2` | previous frame (`UsePreviousFrame`) |
-| `sampler3` | depth: linearized view depth in `.r` (0 near, 1 far), raw depth in `.g`, perceptual display depth `pow(.r, 4)` in `.b` |
+| `sampler3` | depth: log-encoded view depth in `.r` (`log(dist/near)/log(256)`, 0 near, 1 at near*256; recover distance as `near * pow(256, .r)`), raw depth in `.g`, display depth `pow(.r, 1.8)` in `.b`, sub-code fraction in `.a` (`.r + .a/255` is the precise value) |
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera) |
 | `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
 | `sampler6` | vertex color rgba |
@@ -106,7 +106,7 @@ world/view/proj matrices and viewport on the CPU, and replayed into a
 G-buffer at presentation time, before the post chain runs. The buffers
 therefore follow the 3D world, not the display framebuffer.
 
-- **Depth** (`sampler3`): `.r` is linear view depth normalized with the
+- **Depth** (`sampler3`): `.r` is log-encoded view depth (see sampler table) normalized with the
   game's real projection near/far (derived from the proj matrix; sky and
   far geometry read 1), `.g` is raw NDC depth 0..1. Only opaque-ish 3D
   triangles are captured: through-mode (2D/HUD), clear mode, rectangles,
