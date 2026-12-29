@@ -212,9 +212,11 @@ protected:
 	bool BindSource(int binding, bool bindStereo);
 
 	// Advance shaders: depth (sampler3), normal (sampler4), material
-	// (sampler5) and vertex color (sampler6). Phase 2b replays captured
-	// GE 3D draws into a G-buffer; phase 2a's display-depth passes are
-	// the fallback when no capture is available.
+	// (sampler5) and vertex color (sampler6). Default mode derives
+	// depth/normal from the rendered framebuffer's depth attachment
+	// (stable by construction, no capture cost; sampler5/6 are the
+	// source color). The experimental capture mode replays captured
+	// GE 3D draws into a G-buffer instead.
 	bool CompileAdvancePipelines();
 	bool CompileAdvanceGBufferPipeline(bool compact);
 	bool PrepareAdvanceGBuffer(int w, int h);
@@ -279,6 +281,7 @@ protected:
 	double advanceReplayMs_ = 0.0;
 	int advancePassCount_ = 0;
 	bool advanceBuffersNeeded_ = false;
+	bool advanceCaptureMode_ = false;  // experimental GE capture/replay; default presentation depth
 	bool advanceBuffersValid_ = false;
 	// Last presented capture frame prepared into the FBOs above.
 	// Duplicate presents of the same GE frame (30fps game on a 60Hz

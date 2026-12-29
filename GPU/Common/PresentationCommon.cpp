@@ -314,10 +314,13 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	uniforms->setting2[2] = GetShaderSettingValue(shaderInfo, 6, "SettingCurrentValue7");
 	uniforms->setting2[3] = GetShaderSettingValue(shaderInfo, 7, "SettingCurrentValue8");
 
-	// Advance shaders: with GE capture (phase 2b) these are the game's
-	// actual projection near/far; the phase 2a fallback linearization
-	// uses the assumed ratio instead (see docs/AdvanceShaders.md).
+	// Advance shaders: near/far are the game's actual projection
+	// near/far, from GE capture in capture mode or from the
+	// lightweight per-frame tracking in presentation-depth mode.
+	// Only when neither has seen a 3D prim yet does linearization
+	// fall back to an assumed ratio of 100.
 	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+	float trackedNear = 0.0f, trackedFar = 0.0f;
 	if (advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
 		uniforms->depthParams[0] = capture.nearZ;
 		uniforms->depthParams[1] = capture.farZ;
@@ -326,6 +329,11 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 		// the game's far plane compresses the scene near 1.
 		uniforms->depthParams[2] = capture.depthAutoNear;
 		uniforms->depthParams[3] = capture.depthAutoFar;
+	} else if (AdvanceGetTrackedNearFar(&trackedNear, &trackedFar)) {
+		uniforms->depthParams[0] = trackedNear;
+		uniforms->depthParams[1] = trackedFar;
+		uniforms->depthParams[2] = 0.0f;  // no auto range without capture
+		uniforms->depthParams[3] = 1.0f;
 	} else {
 		uniforms->depthParams[0] = 1.0f;    // assumed near
 		uniforms->depthParams[1] = 100.0f;  // assumed far
@@ -457,16 +465,26 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 		}
 		advanceNeeds_ |= needs;
 	}
+	advanceCaptureMode_ = config.bAdvanceCaptureGBuffer;
 	if (advanceBuffersNeeded_) {
-		const bool compact = (advanceNeeds_ & (ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR)) == 0;
-		if (!CompileAdvancePipelines() || !CompileAdvanceGBufferPipeline(compact)) {
+		if (!CompileAdvancePipelines()) {
 			// Keep the chain running; sampler3/4 fall back to the source color.
 			ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
 			advanceBuffersNeeded_ = false;
+		} else if (advanceCaptureMode_) {
+			const bool compact = (advanceNeeds_ & (ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR)) == 0;
+			if (!CompileAdvanceGBufferPipeline(compact)) {
+				// Capture unavailable: presentation depth still works.
+				ERROR_LOG(Log::FrameBuf, "Advance G-buffer pipeline failed to compile, using presentation depth");
+				advanceCaptureMode_ = false;
+			}
 		}
 	}
-	// Phase 2b: record GE 3D draws only while an advance shader needs them.
-	AdvanceCaptureSetEnabled(advanceBuffersNeeded_, advanceNeeds_);
+	// Default: no geometry capture at all, only near/far tracking.
+	// Experimental capture mode records GE 3D draws while an advance
+	// shader needs them.
+	AdvanceCaptureSetEnabled(advanceBuffersNeeded_ && advanceCaptureMode_, advanceNeeds_);
+	AdvanceSetDepthTracking(advanceBuffersNeeded_);
 
 	usePostShader_ = true;
 	return true;
@@ -833,6 +851,7 @@ void PresentationCommon::DestroyPostShader() {
 	advanceReplayVerts_.clear();
 	advanceReplayVertsCompact_.clear();
 	AdvanceCaptureSetEnabled(false);
+	AdvanceSetDepthTracking(false);
 	postShaderInfo_.clear();
 	postShaderFBOUsage_.clear();
 }
@@ -922,10 +941,12 @@ bool PresentationCommon::BindSource(int binding, bool bindStereo) {
 }
 
 
-// Advance shaders phase 2a: built-in fullscreen passes that turn the source
-// framebuffer's depth attachment into sampler3 (linearized depth) and
-// sampler4 (screen-space normal derived from that depth). True GE
-// normal/material MRT capture is phase 2b.
+// Advance shaders default mode: built-in fullscreen passes that turn
+// the source framebuffer's depth attachment (the exact depth the
+// color pass wrote, so it cannot pop or flicker against the image)
+// into sampler3 (linearized depth) and sampler4 (view-space normal
+// reconstructed from that depth). The experimental capture mode
+// replays GE draws instead; these passes are its fallback too.
 static const char *advanceVertexShader = R"(
 #ifdef GL_ES
 precision mediump float;
@@ -949,13 +970,21 @@ uniform sampler2D sampler0;
 uniform vec4 u_depthParams;
 varying vec2 v_texcoord0;
 void main() {
-	float raw = texture2D(sampler0, v_texcoord0).r;
+	float raw = clamp(texture2D(sampler0, v_texcoord0).r, 0.0, 1.0);
 	float nearZ = u_depthParams.x;
 	float farZ = u_depthParams.y;
-	// Assumed-ratio linearization; raw is kept in .g for shaders that
-	// would rather do their own.
-	float lin = nearZ / max(farZ - raw * (farZ - nearZ), 0.0001);
-	gl_FragColor = vec4(clamp(lin, 0.0, 1.0), raw, 0.0, 1.0);
+	// GE screen depth is clipZ/w mapped 0..1 for the standard
+	// viewport, so the perspective inverse recovers view distance:
+	// dist = near*far / (far - raw*(far-near)), raw 0 = near plane,
+	// raw 1 = far plane / cleared sky.
+	float dist = nearZ * farZ / max(farZ - raw * (farZ - nearZ), 0.0001);
+	float lin = clamp((dist - nearZ) / max(farZ - nearZ, 0.0001), 0.0, 1.0);
+	// .r linear view depth 0..1, .g raw, .b perceptual display depth:
+	// linear depth compresses most of a scene into the top of the
+	// range (tight far plane), so a plain grayscale view washes out
+	// white; pow(lin, 4) spreads that band back over the gradient
+	// while sky (lin 1) stays white.
+	gl_FragColor = vec4(lin, raw, pow(lin, 4.0), 1.0);
 }
 )";
 
@@ -968,14 +997,43 @@ uniform sampler2D sampler0;
 uniform vec2 u_texelDelta;
 uniform vec4 u_depthParams;
 varying vec2 v_texcoord0;
-float linDepth(vec2 uv) { return texture2D(sampler0, uv).r; }
+// sampler0 is the linearized depth texture (.r 0 near .. 1 far).
+float viewDist(vec2 uv) {
+	float lin = texture2D(sampler0, uv).r;
+	return u_depthParams.x + lin * (u_depthParams.y - u_depthParams.x);
+}
+// Approximate view-space position. The exact projection is not
+// available at presentation; a nominal 60 degree vertical FOV and
+// the buffer aspect give normals with the right orientation and
+// proportions for lighting/AO use. uv y grows downward on screen,
+// view y grows up.
+vec3 viewPos(vec2 uv, float dist) {
+	float aspect = u_texelDelta.y / max(u_texelDelta.x, 0.000001);
+	vec2 ndc = uv * 2.0 - 1.0;
+	return vec3(ndc.x * aspect * 0.577, -ndc.y * 0.577, -1.0) * dist;
+}
 void main() {
 	vec2 uv = v_texcoord0;
-	float dx = linDepth(uv + vec2(u_texelDelta.x, 0.0)) - linDepth(uv - vec2(u_texelDelta.x, 0.0));
-	float dy = linDepth(uv + vec2(0.0, u_texelDelta.y)) - linDepth(uv - vec2(0.0, u_texelDelta.y));
-	// Depth grows away from the camera. The y sign follows texture space;
-	// backends with flipped presentation may show green inverted.
-	vec3 n = normalize(vec3(-dx * 6.0, dy * 6.0, 1.0));
+	float dc = viewDist(uv);
+	vec3 pc = viewPos(uv, dc);
+	// Edge-aware tangents: per axis take the neighbor whose depth
+	// is closer to the center, so silhouettes don't smear a halo
+	// normal across the background/foreground boundary.
+	vec2 uvR = uv + vec2(u_texelDelta.x, 0.0);
+	vec2 uvL = uv - vec2(u_texelDelta.x, 0.0);
+	vec2 uvD = uv + vec2(0.0, u_texelDelta.y);
+	vec2 uvU = uv - vec2(0.0, u_texelDelta.y);
+	float dR = viewDist(uvR);
+	float dL = viewDist(uvL);
+	float dD = viewDist(uvD);
+	float dU = viewDist(uvU);
+	vec3 tx = abs(dR - dc) < abs(dL - dc) ? viewPos(uvR, dR) - pc : pc - viewPos(uvL, dL);
+	vec3 ty = abs(dD - dc) < abs(dU - dc) ? viewPos(uvD, dD) - pc : pc - viewPos(uvU, dU);
+	// ty points down-screen; cross(ty, tx) faces the camera (+z)
+	// for a front-facing surface and up (+y, green) for ground.
+	vec3 n = cross(ty, tx);
+	float len = length(n);
+	n = len > 0.000001 ? n / len : vec3(0.0, 0.0, 1.0);
 	gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
 }
 )";
@@ -1099,8 +1157,9 @@ void main() {
 		discard;
 	}
 	if (u_setting.x < 0.5) {
-		// Depth: .r linear view depth, .g raw depth.
-		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, 0.0, 1.0);
+		// Depth: .r linear view depth, .g raw depth, .b perceptual
+		// display depth (same contract as presentation mode).
+		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, pow(clamp(v_texcoord0.w, 0.0, 1.0), 4.0), 1.0);
 	} else if (u_setting.x < 1.5) {
 		vec3 n = v_texcoord0.xyz;
 		float len = length(n);
@@ -1540,17 +1599,21 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	if (srcW <= 0 || srcH <= 0) {
 		return;
 	}
-	// G-buffer at a reduced scale (default 0.5x of the source
-	// framebuffer, so 1x PSP at 2x internal res): replay fill and
-	// post sampling shrink quadratically, edges soften slightly.
-	// UVs are normalized, so alignment/gepeng is unchanged.
-	const int w = std::max(16, (int)lroundf(srcW * advanceBufferScale_));
-	const int h = std::max(16, (int)lroundf(srcH * advanceBufferScale_));
-	// Duplicate present of the same GE frame: the FBOs still hold
-	// exactly this frame's buffers. Reuse them (stable image, no
-	// replay cost) instead of re-preparing from an empty/partial
-	// recording or alternating with the phase 2a fallback.
-	const uint64_t frameId = AdvanceCaptureGetFrame().frameId;
+	// Capture mode: G-buffer at a reduced scale (default 0.5x of
+	// the source framebuffer) to cut replay fill. Presentation
+	// mode: full source resolution; the passes are single quads,
+	// and downsampling depth nearest would shimmer at silhouettes
+	// in motion, which is the flicker this mode exists to avoid.
+	// UVs are normalized either way, so alignment/gepeng is unchanged.
+	const float scale = advanceCaptureMode_ ? advanceBufferScale_ : 1.0f;
+	const int w = std::max(16, (int)lroundf(srcW * scale));
+	const int h = std::max(16, (int)lroundf(srcH * scale));
+	// Duplicate present of the same GE frame (capture mode): the
+	// FBOs still hold exactly this frame's buffers. Reuse them
+	// instead of re-preparing from an empty/partial recording.
+	// Presentation mode just re-runs its quad passes; the depth
+	// attachment it reads is the displayed frame's own.
+	const uint64_t frameId = advanceCaptureMode_ ? AdvanceCaptureGetFrame().frameId : 0;
 	if (frameId != 0 && frameId == advancePreparedFrameId_ && w == advancePreparedWidth_ &&
 			h == advancePreparedHeight_ && advanceNeeds_ == advancePreparedNeeds_) {
 		advanceBuffersValid_ = advancePreparedValid_;
@@ -1567,7 +1630,18 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 }
 
 void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h) {
-	// Phase 2b first: G-buffer replayed from captured GE 3D draws.
+	if (!advanceCaptureMode_) {
+		// Default: presentation depth. No capture, no replay; the
+		// passes below read the source framebuffer's own depth.
+		if ((advanceLogCounter_++ % 120) == 0) {
+			float trackedNear = 0.0f, trackedFar = 0.0f;
+			const bool tracked = AdvanceGetTrackedNearFar(&trackedNear, &trackedFar);
+			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=presentation needs=%u buf=%dx%d near=%.3f far=%.3f tracked=%d",
+				advanceNeeds_, w, h, tracked ? trackedNear : 1.0f, tracked ? trackedFar : 100.0f, tracked ? 1 : 0);
+		}
+	} else {
+	// Experimental capture mode: G-buffer replayed from captured GE
+	// 3D draws, presentation depth as fallback when capture is empty.
 	const double replayStart = time_now_d();
 	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
 	advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
@@ -1591,6 +1665,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	}
 	if (gbufferOk) {
 		return;
+	}
 	}
 	if (!srcFramebuffer_) {
 		// Texture source (software rendering / video): no depth attachment.

@@ -1,8 +1,9 @@
 # Advance shaders
 
 Advance shaders are post-processing shaders with ReShade-style controls and
-access to depth/normal/material buffers captured from the GE 3D rendering
-(phase 2b). They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
+access to depth/normal buffers derived from the rendered framebuffer's
+depth attachment (default), or material/vertex-color buffers from
+experimental GE capture. They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
 managed from Settings > Graphics > Display layout & effects > Advance
 shaders. They run in the same chain as regular postprocessing shaders.
 
@@ -58,7 +59,7 @@ post shader settings.
 | `sampler0` | chain input (previous pass output) |
 | `sampler1` | original frame color |
 | `sampler2` | previous frame (`UsePreviousFrame`) |
-| `sampler3` | depth: linearized view depth in `.r` (0 near, 1 far), raw depth in `.g` |
+| `sampler3` | depth: linearized view depth in `.r` (0 near, 1 far), raw depth in `.g`, perceptual display depth `pow(.r, 4)` in `.b` |
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera) |
 | `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
 | `sampler6` | vertex color rgba |
@@ -67,14 +68,36 @@ Uniforms: `u_texelDelta`, `u_pixelDelta`, `u_time`, `u_timeDelta`,
 `u_setting` (settings 1-4), `u_setting2` (settings 5-8), `u_depthParams`,
 `u_video`, `u_vr`. Declare the ones you use, e.g. `uniform vec4 u_setting2;`.
 
-`u_depthParams` is `(near, far, autoNear, autoFar)`. With GE capture
-near/far are the game's actual projection near/far, and autoNear/autoFar
-are the captured scene's depth range in `sampler3.r` units (percentiles
-of captured vertices, temporally smoothed), for normalizing depth views
-when a tight far plane compresses the scene near 1. In the fallback
-path they are the assumed `(1, 100, 0, 1)`.
+`u_depthParams` is `(near, far, autoNear, autoFar)`. Near/far are the
+game's actual projection near/far (tracked once per frame from the
+first depth-writing 3D prim in presentation mode, from capture in
+capture mode; assumed `(1, 100)` only before any 3D prim is seen).
+AutoNear/autoFar are capture mode's scene depth range in `sampler3.r`
+units; presentation mode reports `(0, 1)` and depth views use the
+perceptual `.b` channel instead.
 
-## Phase 2b GE capture: what the data really is
+## Default mode: presentation depth
+
+Depth comes directly from the source framebuffer's depth attachment —
+the exact depth the color pass wrote — linearized with the tracked
+projection near/far, at full source resolution. The normal is
+reconstructed screen-space from that depth (edge-aware neighbor
+selection, nominal 60° vertical FOV), so ground reads green, walls
+vary with facing, and silhouettes don't halo. There is no geometry
+capture or replay, so nothing can pop or flicker against the image,
+and the cost is one or two fullscreen quad passes.
+
+Tradeoffs: HUD/2D is included in the depth wherever it writes depth
+(most HUD draws disable depth write, leaving scene depth underneath,
+but through-mode draws that write depth will show). Normals are
+screen-space approximations, not GE vertex normals. `sampler5`/`sampler6`
+(material/vertex color) are bound to the original frame color in this
+mode. The Advance buffer scale slider only applies to capture mode.
+
+## Experimental capture mode: GE capture G-buffer
+
+Enable with **Advance capture G-buffer (experimental)** in the Advance
+shaders group (per game, default off).
 
 While an advance shader is in the chain, eligible GE draws are recorded
 as they are submitted (`GPU/Common/AdvanceCapture.cpp`): vertices are
@@ -130,15 +153,10 @@ therefore follow the 3D world, not the display framebuffer.
   sampler4 (normal) is linear, to keep silhouettes stable in motion.
 - Splines/beziers and immediate-mode prims are not recorded yet.
 
-### Fallback (phase 2a)
-
 If nothing was captured this frame (2D game, software rendering, capture
-overflow before any draw), the buffers are generated from the display
-framebuffer's depth attachment instead: depth linearized with an assumed
-near/far ratio of 100 (HUD included), normal derived from the depth
-gradient, and sampler5/6 bound to the original frame color. If that also
-fails, sampler3-6 fall back to the source color so shaders still sample
-something defined.
+overflow before any draw), capture mode falls back to the presentation
+depth passes above. If that also fails, sampler3-6 fall back to the
+source color so shaders still sample something defined.
 
 ## Raw graphics extraction (planned)
 

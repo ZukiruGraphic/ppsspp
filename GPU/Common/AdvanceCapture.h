@@ -142,6 +142,16 @@ void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs = ADVANCE_NEED_ALL);
 bool AdvanceCaptureEnabled();
 uint32_t AdvanceCaptureNeeds();
 
+// Lightweight near/far tracking for the default presentation-depth
+// mode (no geometry capture): the first depth-writing 3D prim of a
+// GE frame snapshots the render projection's near/far, snapshotted
+// again at flip like the capture. One bool check per prim, one
+// matrix read per frame.
+void AdvanceSetDepthTracking(bool enabled);
+bool AdvanceDepthTrackingEnabled();
+void AdvanceNoteDepthPrim();
+bool AdvanceGetTrackedNearFar(float *nearZ, float *farZ);
+
 // Called at presentation BeginFrame (every host frame/vblank). Does
 // NOT clear the recording: a 30fps game renders one GE frame across
 // two vblanks, and clearing per vblank presented half-geometry

@@ -25,6 +25,12 @@
 
 static bool g_advanceCaptureEnabled = false;
 static uint32_t g_advanceNeeds = ADVANCE_NEED_ALL;
+// Presentation-depth mode near/far tracking (see AdvanceCapture.h).
+static bool g_advanceDepthTracking = false;
+static float g_trackedNearRecording = 0.0f;
+static float g_trackedFarRecording = 0.0f;
+static float g_trackedNearPresented = 0.0f;
+static float g_trackedFarPresented = 0.0f;
 // Recording accumulates GE draws until the display flip that shows
 // the frame they produced; presented is that snapshot. Clearing the
 // recording per host frame (vblank) split a 30fps game's frame into
@@ -116,6 +122,12 @@ void AdvanceCaptureBeginFrame() {
 }
 
 void AdvanceCaptureFlip() {
+	if (g_advanceDepthTracking && g_trackedNearRecording > 0.0f) {
+		g_trackedNearPresented = g_trackedNearRecording;
+		g_trackedFarPresented = g_trackedFarRecording;
+	}
+	g_trackedNearRecording = 0.0f;
+	g_trackedFarRecording = 0.0f;
 	if (!g_advanceCaptureEnabled) {
 		return;
 	}
@@ -249,6 +261,59 @@ static bool ProjNearFar(const float proj[16], float *nearZ, float *farZ) {
 	*nearZ = n;
 	*farZ = f;
 	return true;
+}
+
+void AdvanceSetDepthTracking(bool enabled) {
+	g_advanceDepthTracking = enabled;
+	if (!enabled) {
+		g_trackedNearRecording = 0.0f;
+		g_trackedFarRecording = 0.0f;
+		g_trackedNearPresented = 0.0f;
+		g_trackedFarPresented = 0.0f;
+	}
+}
+
+bool AdvanceDepthTrackingEnabled() {
+	return g_advanceDepthTracking;
+}
+
+void AdvanceNoteDepthPrim() {
+	if (!g_advanceDepthTracking || g_trackedNearRecording > 0.0f) {
+		return;
+	}
+	// Only a depth-writing, color-writing 3D prim carries the scene
+	// projection: through/clear are 2D, sky/background draws often
+	// disable depth write and use their own compressed projection,
+	// and color-masked draws are prepasses.
+	if (gstate.isModeThrough() || gstate.isModeClear() || !gstate.isDepthWriteEnabled()) {
+		return;
+	}
+	if ((gstate.getColorMask() & 0xFFFFFF) == 0xFFFFFF) {
+		return;
+	}
+	float projTemp[16];
+	const float *renderProj = GetRenderProjMatrix(projTemp);
+	float nearZ = 0.0f, farZ = 0.0f;
+	if (ProjNearFar(renderProj, &nearZ, &farZ)) {
+		g_trackedNearRecording = nearZ;
+		g_trackedFarRecording = farZ;
+	}
+}
+
+bool AdvanceGetTrackedNearFar(float *nearZ, float *farZ) {
+	// Presented (flipped) values match the displayed frame; before
+	// the first flip, the recording values are the best available.
+	if (g_trackedNearPresented > 0.0f && g_trackedFarPresented > g_trackedNearPresented) {
+		*nearZ = g_trackedNearPresented;
+		*farZ = g_trackedFarPresented;
+		return true;
+	}
+	if (g_trackedNearRecording > 0.0f && g_trackedFarRecording > g_trackedNearRecording) {
+		*nearZ = g_trackedNearRecording;
+		*farZ = g_trackedFarRecording;
+		return true;
+	}
+	return false;
 }
 
 static uint32_t ReadIndex(const void *inds, int indexType, int i) {

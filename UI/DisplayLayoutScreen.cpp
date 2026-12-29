@@ -593,6 +593,14 @@ void DisplayLayoutScreen::CreateViews() {
 		bufferScale->OnChange.Add([](EventParams &e) {
 			NotifyPostChanges();
 		});
+		// Default off: depth/normal are derived from the rendered
+		// framebuffer's depth attachment. On: experimental GE
+		// capture/replay G-buffer (material/vertex color, HUD-free,
+		// but heavier and flicker-prone in motion).
+		CheckBox *captureGBuffer = leftColumn->Add(new CheckBox(&config.bAdvanceCaptureGBuffer, gr->T("Advance capture G-buffer (experimental)")));
+		captureGBuffer->OnClick.Add([](EventParams &e) {
+			NotifyPostChanges();
+		});
 	}
 	ReloadAllPostShaderInfo(screenManager()->getDrawContext());
 	std::vector<ShaderInfo> advanceShaders;

@@ -1573,9 +1573,13 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 	bool applySkin = dec_->skinInDecode;
 
 	// Advance shaders phase 2b: record eligible GE 3D draws for the
-	// G-buffer replay. Inert unless an advance shader is in the chain.
+	// G-buffer replay. Inert unless an advance shader is in the chain
+	// and the experimental capture mode is on. The default
+	// presentation-depth mode only snapshots near/far once per frame.
 	if (AdvanceCaptureEnabled()) {
 		AdvanceCaptureRecordPrim(verts, inds, prim, vertexCount, dec_, vertTypeID, clockwise);
+	} else if (AdvanceDepthTrackingEnabled()) {
+		AdvanceNoteDepthPrim();
 	}
 
 	DeferredInds &di = drawInds_[numDrawInds_++];
