@@ -988,8 +988,12 @@ void main() {
 	float logd = clamp(log(max(dist, nearZ) / nearZ) / log(256.0), 0.0, 1.0);
 	// Alpha packs the sub-code fraction of logd: RGBA8 alone
 	// quantizes depth so coarsely that reconstructed normals are
-	// flat facing blue with speckles. logd ~= .r + .a / 255.
-	gl_FragColor = vec4(logd, raw, pow(logd, 1.8), fract(logd * 255.0));
+	// flat facing blue with speckles. .r must be floored to a code
+	// boundary: stored round-to-nearest plus fract() in .a would
+	// double-count up to a full code, a sawtooth error that stripes
+	// reconstructed normals in contour bands. logd = .r + .a / 255.
+	float scaled = logd * 255.0;
+	gl_FragColor = vec4(floor(scaled) / 255.0, raw, pow(logd, 1.8), fract(scaled));
 }
 )";
 
@@ -1000,46 +1004,76 @@ precision mediump int;
 #endif
 uniform sampler2D sampler0;
 uniform vec2 u_texelDelta;
-uniform vec4 u_depthParams;
 varying vec2 v_texcoord0;
 // sampler0 is the log-encoded depth texture
-// (.r = log(dist/near) / log(256), 0 near .. 1 at near*256).
-float viewDist(vec2 uv) {
+// (.r = floor(log(dist/near) / log(256) * 255) / 255, .a the
+// sub-code fraction, so .r + .a / 255 is the precise log depth).
+float logDepth(vec2 uv) {
 	vec4 d = texture2D(sampler0, uv);
-	// .a is the packed sub-code fraction (see depth pass).
-	float logd = d.r + d.a / 255.0;
-	return u_depthParams.x * pow(256.0, logd);
+	return d.r + d.a / 255.0;
 }
-// Approximate view-space position. The exact projection is not
-// available at presentation; a nominal 60 degree vertical FOV and
-// the buffer aspect give normals with the right orientation and
-// proportions for lighting/AO use. uv y grows downward on screen,
-// view y grows up.
-vec3 viewPos(vec2 uv, float dist) {
-	float aspect = u_texelDelta.y / max(u_texelDelta.x, 0.000001);
-	vec2 ndc = uv * 2.0 - 1.0;
-	return vec3(ndc.x * aspect * 0.577, -ndc.y * 0.577, -1.0) * dist;
+// Depth at a point, averaged over a short perpendicular span with
+// bilateral weights. The packed depth still quantizes enough that
+// a raw two-tap gradient stripes sloped ground in contour bands;
+// averaging along the contour direction removes the sawtooth
+// without blurring across silhouettes (far samples weigh ~0).
+float logDepthSmooth(vec2 uv, vec2 perp, float ref) {
+	float sum = 0.0;
+	float wsum = 0.0;
+	for (int i = -2; i <= 2; i++) {
+		float l = logDepth(uv + perp * float(i));
+		float dl = (l - ref) * 64.0;
+		float w = 1.0 / (1.0 + dl * dl);
+		sum += l * w;
+		wsum += w;
+	}
+	return sum / wsum;
 }
 void main() {
 	vec2 uv = v_texcoord0;
-	float dc = viewDist(uv);
-	vec3 pc = viewPos(uv, dc);
-	// Edge-aware tangents: per axis take the neighbor whose depth
-	// is closer to the center, so silhouettes don't smear a halo
-	// normal across the background/foreground boundary.
-	// Step a couple of texels so the gradient spans enough depth
-	// change to beat the packed encoding's remaining quantization.
-	vec2 step = u_texelDelta * 2.0;
-	vec2 uvR = uv + vec2(step.x, 0.0);
-	vec2 uvL = uv - vec2(step.x, 0.0);
-	vec2 uvD = uv + vec2(0.0, step.y);
-	vec2 uvU = uv - vec2(0.0, step.y);
-	float dR = viewDist(uvR);
-	float dL = viewDist(uvL);
-	float dD = viewDist(uvD);
-	float dU = viewDist(uvU);
-	vec3 tx = abs(dR - dc) < abs(dL - dc) ? viewPos(uvR, dR) - pc : pc - viewPos(uvL, dL);
-	vec3 ty = abs(dD - dc) < abs(dU - dc) ? viewPos(uvD, dD) - pc : pc - viewPos(uvU, dU);
+	float lc = logDepth(uv);
+	// Wider footprint farther away, where one depth code spans
+	// more screen rows and contour bands get dense.
+	float stepTexels = 2.0 + lc * 6.0;
+	vec2 step = u_texelDelta * stepTexels;
+	vec2 perpX = vec2(0.0, u_texelDelta.y * 2.0);
+	vec2 perpY = vec2(u_texelDelta.x * 2.0, 0.0);
+	float lR = logDepthSmooth(uv + vec2(step.x, 0.0), perpX, lc);
+	float lL = logDepthSmooth(uv - vec2(step.x, 0.0), perpX, lc);
+	float lD = logDepthSmooth(uv + vec2(0.0, step.y), perpY, lc);
+	float lU = logDepthSmooth(uv - vec2(0.0, step.y), perpY, lc);
+	// Gradient of log depth per uv unit. Edge-aware: if one side
+	// jumps (silhouette against sky/background), use the other
+	// side one-sided instead of smearing a halo normal across it.
+	float gx;
+	if (abs(lR - lc) > 0.08 && abs(lL - lc) <= 0.08) {
+		gx = (lc - lL) / step.x;
+	} else if (abs(lL - lc) > 0.08 && abs(lR - lc) <= 0.08) {
+		gx = (lR - lc) / step.x;
+	} else {
+		gx = (lR - lL) / (2.0 * step.x);
+	}
+	float gy;
+	if (abs(lD - lc) > 0.08 && abs(lU - lc) <= 0.08) {
+		gy = (lc - lU) / step.y;
+	} else if (abs(lU - lc) > 0.08 && abs(lD - lc) <= 0.08) {
+		gy = (lD - lc) / step.y;
+	} else {
+		gy = (lD - lU) / (2.0 * step.y);
+	}
+	// View position p = ray(uv) * dist, dist = near * 256^logd.
+	// Tangents dp/du and dp/dv divided by dist (a positive scale,
+	// so the cross product direction is unchanged):
+	//   tx = dray/du + ray * ln(256) * gx
+	// Working in log space keeps every intermediate small, which
+	// also survives mediump on GLES drivers that ignore highp.
+	// Nominal 60 degree vertical FOV; uv y grows downward on
+	// screen, view y grows up.
+	float aspect = u_texelDelta.y / max(u_texelDelta.x, 0.000001);
+	vec2 ndc = uv * 2.0 - 1.0;
+	vec3 ray = vec3(ndc.x * aspect * 0.577, -ndc.y * 0.577, -1.0);
+	vec3 tx = vec3(2.0 * aspect * 0.577, 0.0, 0.0) + ray * (5.545 * gx);
+	vec3 ty = vec3(0.0, -2.0 * 0.577, 0.0) + ray * (5.545 * gy);
 	// ty points down-screen; cross(ty, tx) faces the camera (+z)
 	// for a front-facing surface and up (+y, green) for ground.
 	vec3 n = cross(ty, tx);
@@ -1175,7 +1209,9 @@ void main() {
 		// Depth: .r log-encoded view depth, .g raw depth, .b the
 		// same log depth for display (same contract as
 		// presentation mode).
-		gl_FragColor = vec4(v_texcoord0.w, gl_FragCoord.z, pow(clamp(v_texcoord0.w, 0.0, 1.0), 1.8), fract(clamp(v_texcoord0.w, 0.0, 1.0) * 255.0));
+		float logd = clamp(v_texcoord0.w, 0.0, 1.0);
+		float scaled = logd * 255.0;
+		gl_FragColor = vec4(floor(scaled) / 255.0, gl_FragCoord.z, pow(logd, 1.8), fract(scaled));
 	} else if (u_setting.x < 1.5) {
 		vec3 n = v_texcoord0.xyz;
 		float len = length(n);
