@@ -108,6 +108,8 @@ struct AdvanceCaptureFrame {
 	int skippedThroughOrClear = 0;
 	int skippedNoDepth = 0;
 	int skippedBlended = 0;
+	int skippedColorMask = 0;  // depth/stencil prepass draws (no color write)
+	int behindTris = 0;  // triangles fully behind the camera / non-finite
 	int insideVerts = 0;
 	int noNormalVerts = 0;  // verts without a usable vertex normal (face normal filled in)
 	int faceNormalTris = 0;
@@ -126,6 +128,11 @@ struct AdvanceCaptureFrame {
 	// Framebuffer address most recorded vertices targeted (the main 3D
 	// render target, as opposed to render-to-texture passes).
 	uint32_t DominantFramebufAddr() const;
+	// Dominant target including render-target size: a shadow/reflection
+	// pass can reuse the main framebuffer address at a different size,
+	// and its geometry (normalized by that size) must not replay into
+	// the main G-buffer.
+	void DominantTarget(uint32_t *addr, int *rtWidth, int *rtHeight) const;
 	bool HasNormals(uint32_t framebufAddr) const;
 };
 

@@ -55,6 +55,8 @@ static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	frame.skippedThroughOrClear = 0;
 	frame.skippedNoDepth = 0;
 	frame.skippedBlended = 0;
+	frame.skippedColorMask = 0;
+	frame.behindTris = 0;
 	frame.insideVerts = 0;
 	frame.noNormalVerts = 0;
 	frame.faceNormalTris = 0;
@@ -164,35 +166,46 @@ const AdvanceCaptureFrame &AdvanceCaptureGetFrame() {
 	return g_presentedFrame;
 }
 
-uint32_t AdvanceCaptureFrame::DominantFramebufAddr() const {
+void AdvanceCaptureFrame::DominantTarget(uint32_t *addr, int *rtWidth, int *rtHeight) const {
 	// Few distinct targets per frame; a small linear tally is fine.
-	uint32_t addrs[16] = {};
-	uint32_t counts[16] = {};
-	int numAddrs = 0;
+	// Keyed by address AND size (see header).
+	struct Target { uint32_t addr; int w; int h; uint32_t count; };
+	Target targets[16] = {};
+	int numTargets = 0;
 	for (const auto &draw : draws) {
 		int i = 0;
-		for (; i < numAddrs; i++) {
-			if (addrs[i] == draw.framebufAddr) {
+		for (; i < numTargets; i++) {
+			if (targets[i].addr == draw.framebufAddr && targets[i].w == draw.rtWidth && targets[i].h == draw.rtHeight) {
 				break;
 			}
 		}
-		if (i == numAddrs) {
-			if (numAddrs >= 16) {
+		if (i == numTargets) {
+			if (numTargets >= 16) {
 				continue;
 			}
-			addrs[numAddrs++] = draw.framebufAddr;
+			targets[numTargets++] = {draw.framebufAddr, draw.rtWidth, draw.rtHeight, 0};
 		}
-		counts[i] += draw.count;
+		targets[i].count += draw.count;
 	}
-	uint32_t bestAddr = 0;
+	*addr = 0;
+	*rtWidth = 0;
+	*rtHeight = 0;
 	uint32_t bestCount = 0;
-	for (int i = 0; i < numAddrs; i++) {
-		if (counts[i] > bestCount) {
-			bestCount = counts[i];
-			bestAddr = addrs[i];
+	for (int i = 0; i < numTargets; i++) {
+		if (targets[i].count > bestCount) {
+			bestCount = targets[i].count;
+			*addr = targets[i].addr;
+			*rtWidth = targets[i].w;
+			*rtHeight = targets[i].h;
 		}
 	}
-	return bestAddr;
+}
+
+uint32_t AdvanceCaptureFrame::DominantFramebufAddr() const {
+	uint32_t addr;
+	int w, h;
+	DominantTarget(&addr, &w, &h);
+	return addr;
 }
 
 bool AdvanceCaptureFrame::HasNormals(uint32_t framebufAddr) const {
@@ -651,6 +664,17 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		frame.skippedNoDepth++;
 		return;
 	}
+	// Color fully masked off: a depth/stencil prepass (shadow map,
+	// depth prepass, stencil volume). It writes no visible surface,
+	// and replaying it puts a second copy of the geometry in the
+	// G-buffer at the same depth, often with the opposite cull mode
+	// (front-face culling for shadow acne), so large areas flipped
+	// normal hue as the two copies traded the depth tie in motion.
+	if ((gstate.getColorMask() & 0xFFFFFF) == 0xFFFFFF) {
+		frame.skippedDraws++;
+		frame.skippedColorMask++;
+		return;
+	}
 	const bool hasVertexColor = (vertTypeID & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 	if (gstate.isAlphaBlendEnabled()) {
 		const bool identityBlend = gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getFixA() == 0xFFFFFF &&
@@ -744,6 +768,24 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	const float specMask = Clamp01(((specular & 0xFF) + ((specular >> 8) & 0xFF) + ((specular >> 16) & 0xFF)) / (3.0f * 255.0f));
 	const bool diffuseFromVertex = hasVertexColor && (gstate.getMaterialUpdate() & 2);
 
+	// GE depth state. The color pass does not order by raw clip z:
+	// screen depth is clipZ/w * vpZScale + vpZCenter (0..65535),
+	// clamped to the depth range, and compared with the depth test
+	// function. Sky/background/mountain draws routinely use a
+	// compressed or offset Z viewport (or a depth range pinned to
+	// max) to sit behind the world; replaying raw clip z put those
+	// huge polygons in front of the terrain, flipping coverage as
+	// the camera moved. Replay depth below is the GE depth itself,
+	// normalized, so ordering matches the color pass.
+	const float vpZScale = gstate.getViewportZScale();
+	const float vpZCenter = gstate.getViewportZCenter();
+	const float depthRangeMin = (float)gstate.getDepthRangeMin();
+	const float depthRangeMax = (float)gstate.getDepthRangeMax();
+	const bool depthClip = gstate.isDepthClipEnabled();
+	const GEComparison depthFunc = gstate.getDepthTestFunction();
+	const bool depthWrite = gstate.isDepthWriteEnabled();
+	const bool reversedDepthFunc = depthFunc == GE_COMP_GEQUAL || depthFunc == GE_COMP_GREATER;
+	const bool alwaysDepth = !gstate.isDepthTestEnabled() || depthFunc == GE_COMP_ALWAYS;
 	const float vpScaleX = gstate.getViewportXScale();
 	const float vpScaleY = gstate.getViewportYScale();
 	const float vpCenterX = gstate.getViewportXCenter();
@@ -798,18 +840,61 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		const float screenY = clip[1] * recipW * vpScaleY + vpCenterY - gstate.getOffsetY();
 		const float ndcX = ((screenX + rtOffsetX) / (float)rtWidth) * 2.0f - 1.0f;
 		const float ndcY = ((screenY + rtOffsetY) / (float)rtHeight) * 2.0f - 1.0f;
-		const float rawDepth = Clamp01(clip[2] * recipW * 0.5f + 0.5f);
+
+		// Replay clip z (homogeneous, i.e. already multiplied by w).
+		// GE depth = clipZ/w * vpZScale + vpZCenter, so GE depth * w
+		// = clipZ * vpZScale + vpZCenter * w: affine in clip coords,
+		// which keeps GPU clipping correct for triangles crossing
+		// the near plane. The old code clamped raw depth to 0..1
+		// before multiplying by w, which broke homogeneity: a vertex
+		// behind the camera got its z sign flipped and the clipped
+		// triangle smeared across the screen as a huge flat polygon.
+		float replayClipZ;
+		if (alwaysDepth || !depthWrite) {
+			// Drawn regardless of depth, or without writing depth
+			// (sky/background fill, glow, painter-ordered layers):
+			// park it at far so depth-writing surfaces always win
+			// the G-buffer, whatever order the game drew it in.
+			// Among themselves LESS_EQUAL keeps painter order.
+			replayClipZ = w;
+		} else {
+			float geDepthTimesW = clip[2] * vpZScale + vpZCenter * w;
+			if (w > 0.0f) {
+				// Depth range clamp, like the color pass (min/max
+				// clipping, plus 0..65535 when depth clip is on).
+				float geDepth = geDepthTimesW / w;
+				float lo = depthRangeMin;
+				float hi = depthRangeMax;
+				if (depthClip) {
+					lo = std::max(lo, 0.0f);
+					hi = std::min(hi, 65535.0f);
+				}
+				geDepth = std::max(lo, std::min(hi, geDepth));
+				geDepthTimesW = geDepth * w;
+			}
+			replayClipZ = geDepthTimesW / 65535.0f;
+			if (reversedDepthFunc) {
+				// Game compares with GEQUAL/GREATER (reversed
+				// depth): flip so replay LESS_EQUAL orders the
+				// same way.
+				replayClipZ = w - replayClipZ;
+			}
+			replayClipZ -= depthBias * w;
+		}
 
 		// View-space distance: camera looks down -Z in GE view space
 		// for standard projections (proj[11] == -1).
 		const float viewDist = p[11] < 0.0f ? -view[2] : view[2];
 		float linearDepth;
 		if (hasNearFar) {
-			linearDepth = Clamp01((viewDist - nearZ) / (farZ - nearZ));
+			// Unclamped: clamping per-vertex breaks interpolation
+			// across the near plane (behind-camera verts pinned to
+			// 0). Consumers clamp; the histogram filters extremes.
+			linearDepth = (viewDist - nearZ) / (farZ - nearZ);
 		} else {
 			// No usable near/far (orthographic/custom proj): fall back
 			// to raw depth so the buffer still shows structure.
-			linearDepth = rawDepth;
+			linearDepth = Clamp01(clip[2] * recipW * 0.5f + 0.5f);
 		}
 
 		float viewNormal[3] = {0.0f, 0.0f, 1.0f};
@@ -847,7 +932,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		AdvanceCaptureVertex v{};
 		v.clip[0] = ndcX * w;
 		v.clip[1] = ndcY * w;
-		v.clip[2] = std::max(0.0f, rawDepth - depthBias) * w;
+		v.clip[2] = replayClipZ;
 		v.clip[3] = w;
 		v.normal[0] = viewNormal[0];
 		v.normal[1] = viewNormal[1];
@@ -871,7 +956,12 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		v.uv[1] = uv[1];
 		if (w > 0.0f && ndcX >= -1.0f && ndcX <= 1.0f && ndcY >= -1.0f && ndcY <= 1.0f) {
 			frame.insideVerts++;
-			frame.depthHist[std::min(63, (int)(linearDepth * 64.0f))]++;
+			// Depth histogram is accumulated per-triangle, weighted
+			// by screen area, in emitTri: per-vertex weighting let
+			// dense small geometry (and sky verts at depth 1) skew
+			// the auto range while huge terrain triangles, which
+			// cover most pixels, barely counted. That kept the
+			// depth view washed white.
 		}
 		if (compact) {
 			AdvanceCaptureVertexCompact cv;
@@ -1005,19 +1095,46 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		// (NDC x right, y down, same orientation as PSP screen).
 		float area2 = 0.0f;
 		bool allFrontW = true;
+		bool anyFrontW = false;
+		bool finite = true;
+		float centroidNdc[2] = {0.0f, 0.0f};
+		float centroidLinearDepth = 0.0f;
 		{
 			float ndc[3][2];
 			for (int i = 0; i < 3; i++) {
 				const float *clip = compact ? frame.vertsCompact[base + i].clip : frame.verts[base + i].clip;
+				const float *normal = compact ? frame.vertsCompact[base + i].normal : frame.verts[base + i].normal;
 				if (clip[3] <= 0.0f) {
 					allFrontW = false;
+				} else {
+					anyFrontW = true;
+				}
+				for (int k = 0; k < 4; k++) {
+					finite = finite && std::isfinite(clip[k]);
 				}
 				const float invW = clip[3] != 0.0f ? 1.0f / clip[3] : 0.0f;
 				ndc[i][0] = clip[0] * invW;
 				ndc[i][1] = clip[1] * invW;
+				centroidNdc[0] += ndc[i][0] / 3.0f;
+				centroidNdc[1] += ndc[i][1] / 3.0f;
+				centroidLinearDepth += normal[3] / 3.0f;
 			}
 			area2 = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1]) -
 				(ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
+		}
+		if (!finite || !anyFrontW) {
+			// Fully behind the camera (or garbage coords): the GE
+			// clips these away; replaying them can only smear.
+			// Triangles merely crossing the near plane are kept:
+			// homogeneous clip coords let the GPU clip them
+			// correctly, like the color pass.
+			if (compact) {
+				frame.vertsCompact.resize(base);
+			} else {
+				frame.verts.resize(base);
+			}
+			frame.behindTris++;
+			return;
 		}
 		if (cullEnabled && allFrontW &&
 				((cullMode == GE_CULL_CCW && area2 <= 0.0f) ||
@@ -1029,6 +1146,17 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			}
 			frame.culledTris++;
 			return;
+		}
+		// Area-weighted depth histogram for the auto range (see
+		// emitVertex). Extremes excluded: sky/far verts at depth 1
+		// and near-plane verts at 0 would pin the percentiles and
+		// wash the depth view out.
+		if (allFrontW && centroidNdc[0] >= -1.0f && centroidNdc[0] <= 1.0f &&
+				centroidNdc[1] >= -1.0f && centroidNdc[1] <= 1.0f &&
+				centroidLinearDepth > 0.001f && centroidLinearDepth < 0.999f) {
+			const float weight = std::min(1.0f, std::fabs(area2) * 0.125f);
+			const int bin = std::min(63, (int)(centroidLinearDepth * 64.0f));
+			frame.depthHist[bin] += 1 + (uint32_t)(weight * 4095.0f);
 		}
 		if (!needNormal || (valid[0] && valid[1] && valid[2])) {
 			return;
@@ -1063,9 +1191,18 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			// when the triangle itself flips facing (then it is a
 			// backface and culled above when culling is on).
 			const float projDet = renderProj[0] * renderProj[5] - renderProj[4] * renderProj[1];
-			const float sign = (area2 >= 0.0f ? 1.0f : -1.0f) *
+			float sign = (area2 >= 0.0f ? 1.0f : -1.0f) *
 				(vpScaleX * vpScaleY >= 0.0f ? 1.0f : -1.0f) *
 				(projDet >= 0.0f ? 1.0f : -1.0f);
+			if (!allFrontW) {
+				// Screen area is meaningless with a vertex behind
+				// the camera; orient by the view-space centroid
+				// instead (normal must point back toward camera).
+				const float cx = (vp[0][0] + vp[1][0] + vp[2][0]) / 3.0f;
+				const float cy = (vp[0][1] + vp[1][1] + vp[2][1]) / 3.0f;
+				const float cz = (vp[0][2] + vp[1][2] + vp[2][2]) / 3.0f;
+				sign = (n[0] * cx + n[1] * cy + n[2] * cz) > 0.0f ? -1.0f : 1.0f;
+			}
 			if (sign < 0.0f) {
 				n[0] = -n[0];
 				n[1] = -n[1];

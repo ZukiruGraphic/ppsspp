@@ -1381,6 +1381,13 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 // This is just a performance optimization. NOTE: This isn't compatible with really accurate culling,
 // unless we refactor things a bit.
 int DrawEngineCommon::ExtendNonIndexedPrim(const uint32_t *cmd, const uint32_t *stall, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, bool isTriangle, ClipInfoFlags clipInfoFlags, int maxVerts) {
+	if (lastPrimTrimmed_) {
+		// Offset math below assumes dv.vertexCount is where the next
+		// prim's verts start; a trimmed TRIANGLES count breaks that
+		// (caller advances the full count). Bail to the main loop,
+		// which submits the prim normally.
+		return 0;
+	}
 	if (clipInfoFlags & ClipInfoFlags::Valid) {
 		clipInfoFlags_ |= clipInfoFlags;
 	}
@@ -1554,10 +1561,13 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 	} else if (prim == GE_PRIM_TRIANGLES) {
 		// Make sure the vertex count is divisible by 3, round down. See issue #7503
 		const int rem = vertexCount % 3;
+		lastPrimTrimmed_ = rem != 0 && !inds;
 		if (rem != 0) {
 			vertexCount -= rem;
 			GetIndexBounds(inds, vertexCount, vertTypeID, &lowerBound, &upperBound);
 		}
+	} else {
+		lastPrimTrimmed_ = false;
 	}
 
 	bool applySkin = dec_->skinInDecode;

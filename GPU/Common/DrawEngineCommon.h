@@ -437,6 +437,11 @@ protected:
 	IndexGenerator indexGen;
 	int numDecodedVerts_ = 0;
 	GEPrimitiveType prevPrim_ = GE_PRIM_INVALID;
+	// Advance capture: the last SubmitPrim trimmed a TRIANGLES count
+	// to a multiple of 3, so DeferredVerts::vertexCount no longer
+	// matches where the next consecutive prim's vertices start and
+	// ExtendNonIndexedPrim's offset math would read shifted verts.
+	bool lastPrimTrimmed_ = false;
 
 	// Shader blending state
 	bool fboTexBound_ = false;
