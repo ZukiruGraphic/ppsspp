@@ -720,6 +720,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		return;
 	}
 	const uint32_t needs = g_advanceNeeds;
+	const bool needDepth = (needs & ADVANCE_NEED_DEPTH) != 0;
 	const bool needNormal = (needs & ADVANCE_NEED_NORMAL) != 0;
 	const bool needMaterial = (needs & ADVANCE_NEED_MATERIAL) != 0;
 	const bool needVColor = (needs & ADVANCE_NEED_VCOLOR) != 0;
@@ -738,7 +739,18 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		frame.skippedThroughOrClear++;
 		return;
 	}
-	if (!gstate.isDepthTestEnabled() && !gstate.isDepthWriteEnabled()) {
+	// Only depth-writing, depth-tested geometry enters the buffer.
+	// Draws without depth write (skybox/background fill, glow,
+	// painter-ordered layers, decals) or without depth test
+	// (always-on-top) are not occluding physical surfaces: replaying
+	// them parked at far covered the sky with huge flat polygons
+	// whose normals flipped as coverage traded in motion. The
+	// normal buffer must contain exactly the surfaces that wrote
+	// the presentation depth attachment. If a game painter-sorts
+	// its whole world without depth writes, capture comes up empty
+	// and the caller falls back to reconstruction.
+	if (!gstate.isDepthWriteEnabled() || !gstate.isDepthTestEnabled() ||
+			gstate.getDepthTestFunction() == GE_COMP_ALWAYS) {
 		frame.skippedDraws++;
 		frame.skippedNoDepth++;
 		return;
@@ -882,8 +894,9 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// Draw-order depth bias: later draws win exact/near depth ties
 	// deterministically (decals/roads layered on ground), instead
 	// of the winner flipping with subpixel sampling in motion.
-	// One D24 step per recorded draw, capped.
-	const float depthBias = std::min(frame.recordedDraws, 2000) * 6.0e-8f;
+	// Four D24 steps per recorded draw, capped: one step rounded
+	// to a tie at some depths and the winner flipped in motion.
+	const float depthBias = std::min(frame.recordedDraws, 2000) * 2.4e-7f;
 	auto emitVertex = [&](int srcIndex, float viewPosOut[3]) -> bool {
 		if (srcIndex < (int)lowerBound || srcIndex > (int)upperBound) {
 			srcIndex = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
@@ -964,8 +977,12 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		// View-space distance: camera looks down -Z in GE view space
 		// for standard projections (proj[11] == -1).
 		const float viewDist = p[11] < 0.0f ? -view[2] : view[2];
-		float linearDepth;
-		if (hasNearFar) {
+		float linearDepth = 0.0f;
+		if (!needDepth) {
+			// Hybrid mode: depth comes from presentation, capture
+			// only fills normal/material/vcolor. Skip the per-vertex
+			// log() entirely.
+		} else if (hasNearFar) {
 			// Log-encoded depth: log(dist/near) / log(256), the
 			// same encoding the presentation depth pass writes.
 			// Linear normalized depth in an RGBA8 texture quantizes

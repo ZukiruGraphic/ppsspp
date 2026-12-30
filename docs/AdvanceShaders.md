@@ -1,9 +1,9 @@
 # Advance shaders
 
 Advance shaders are post-processing shaders with ReShade-style controls and
-access to depth/normal buffers derived from the rendered framebuffer's
-depth attachment (default), or material/vertex-color buffers from
-experimental GE capture. They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
+access to a depth buffer derived from the rendered framebuffer's depth
+attachment, plus normal/material/vertex-color buffers replayed from the
+physical GE vertex geometry (GE capture). They live in `PSP/SHADERS/ADVANCE/` on the memory stick and are
 managed from Settings > Graphics > Display layout & effects > Advance
 shaders. They run in the same chain as regular postprocessing shaders.
 
@@ -76,87 +76,81 @@ AutoNear/autoFar are capture mode's scene depth range in `sampler3.r`
 units; presentation mode reports `(0, 1)` and depth views use the
 perceptual `.b` channel instead.
 
-## Default mode: presentation depth
+## Default mode: presentation depth + vertex normal (hybrid)
 
-Depth comes directly from the source framebuffer's depth attachment —
-the exact depth the color pass wrote — linearized with the tracked
-projection near/far, at full source resolution. The normal is
-reconstructed screen-space from that depth (edge-aware neighbor
-selection, nominal 60° vertical FOV), so ground reads green, walls
-vary with facing, and silhouettes don't halo. There is no geometry
-capture or replay, so nothing can pop or flicker against the image,
-and the cost is one or two fullscreen quad passes.
+Depth (`sampler3`) comes directly from the source framebuffer's depth
+attachment — the exact depth the color pass wrote — linearized with the
+tracked projection near/far, at full source resolution. Nothing about
+this path changes when a normal/material shader is added.
 
-Tradeoffs: HUD/2D is included in the depth wherever it writes depth
-(most HUD draws disable depth write, leaving scene depth underneath,
-but through-mode draws that write depth will show). Normals are
-screen-space approximations, not GE vertex normals. `sampler5`/`sampler6`
-(material/vertex color) are bound to the original frame color in this
-mode. The Advance buffer scale slider only applies to capture mode.
-
-## Experimental capture mode: GE capture G-buffer
-
-Enable with **Advance capture G-buffer (experimental)** in the Advance
-shaders group (per game, default off).
-
-While an advance shader is in the chain, eligible GE draws are recorded
-as they are submitted (`GPU/Common/AdvanceCapture.cpp`): vertices are
+Normal (`sampler4`), material (`sampler5`) and vertex color
+(`sampler6`) come from GE capture replay: eligible GE draws are recorded
+as they are submitted (`GPU/Common/AdvanceCapture.cpp`), vertices are
 decoded (skinning included), transformed through the game's actual
-world/view/proj matrices and viewport on the CPU, and replayed into a
-G-buffer at presentation time, before the post chain runs. The buffers
-therefore follow the 3D world, not the display framebuffer.
+world/view/proj matrices and viewport on the CPU, and replayed into
+full-source-resolution buffers at presentation time. The normal is the
+GE vertex normal transformed by world then view (view-space, encoded
+rgb); meshes without vertex normals (most world geometry in
+baked-lighting games) get the geometric face normal, smoothed over
+shared vertices within a prim and oriented toward the camera. Flat
+surfaces therefore read as one clean normal color with sharp,
+texel-aligned edges, usable for per-pixel lighting/detail shaders.
 
-- **Depth** (`sampler3`): `.r` is log-encoded view depth (see sampler table) normalized with the
-  game's real projection near/far (derived from the proj matrix; sky and
-  far geometry read 1), `.g` is raw NDC depth 0..1. Only opaque-ish 3D
-  triangles are captured: through-mode (2D/HUD), clear mode, rectangles,
-  draws with depth test and write both off, and alpha-blended draws whose
-  alpha can be below 1 are excluded, so HUD/menus do not appear. Only
-  draws targeting the dominant framebuffer of the frame are replayed, so
-  render-to-texture passes don't pollute the buffer.
-- **Normal** (`sampler4`): the GE vertex normal transformed by
-  world then view (view-space, encoded rgb). Meshes without vertex
-  normals (most world geometry in baked-lighting games) get the
-  geometric face normal, oriented toward the camera.
-- **Alpha test**: draws with a GE alpha test on texture alpha get a
+Screen-space normal reconstruction from depth is **not** used: it reads
+as an emboss effect whose chromatic edges are shifted off the geometry
+(the gradient footprint displaces the normal change from the silhouette),
+which ruins detail accuracy. Reconstruction remains only as a fallback
+when capture produced nothing (2D game, painter-sorted world with no
+depth writes, capture failure).
+
+Capture rules and performance:
+
+- Only depth-writing, depth-tested opaque-ish 3D triangles are recorded:
+  through-mode (2D/HUD), clear mode, rectangles, color-masked prepass
+  draws, draws without depth write or depth test (skybox/background
+  fill, glow, painter layers — replaying those parked at far covered
+  the sky with huge flat polygons), and alpha-blended draws whose alpha
+  can be below 1 are excluded. Only draws targeting the dominant
+  framebuffer of the frame are replayed.
+- Capture runs only while the chain samples sampler4/5/6. A depth-only
+  chain captures nothing and pays only the presentation depth quad.
+  Only the sampled passes are replayed, depth/normal-only chains use a
+  compact 40-byte replay vertex, alpha-test masks are cached across
+  frames with the atlas reused while the set is unchanged, and the
+  per-vertex log-depth computation is skipped when depth is not
+  captured. Buffers are full source resolution and sampled nearest:
+  half-res linear upscale shifted/fringed normal edges.
+- Alpha test: draws with a GE alpha test on texture alpha get a
   CPU-decoded pass/discard mask of the texture's level-0 alpha plane
   (all GE formats incl. CLUT via the loaded palette and DXT1/3/5,
   swizzle honored), packed into an atlas the replay shader discards
-  on, so alpha-tested foliage no longer writes opaque rectangles.
-  Limits: mip level is ignored, primary (vertex/material) alpha is
-  assumed 1, DECAL texfunc is skipped (texture alpha doesn't reach
-  the test there), repeat-wrapped triangles crossing a wrap boundary
-  stay opaque, and at most 64 masks / 1M texels per frame are decoded.
-- **Material** (`sampler5`): GE material diffuse (or vertex color when
+  on per texel (nearest, no mips), so alpha-tested foliage does not
+  write opaque rectangles. Limits: mip level is ignored, primary
+  (vertex/material) alpha is assumed 1, DECAL texfunc is skipped, and
+  repeat-wrapped triangles crossing a wrap boundary stay opaque.
+- Material (`sampler5`): GE material diffuse (or vertex color when
   materialupdate selects it) in rgb, specular luminance in a. Texture
-  albedo is not sampled yet.
-- **Vertex color** (`sampler6`): interpolated vertex color.
+  albedo is not sampled yet. Vertex color (`sampler6`): interpolated
+  vertex color.
+- Frame correspondence: recording accumulates until the actual display
+  flip and is snapshotted there, so the buffers match the displayed
+  color frame even when a 30fps game renders across two vblanks.
+  Duplicate presents between flips reuse the same buffers.
 - Capture is capped (320k expanded vertices per frame) and completely
-  inert when no advance shader is in the chain. Performance: only the
-  passes the chain actually samples are replayed (detected from
-  `sampler3`..`sampler6` in the fragment source, unioned with
-  `RequiresDepth`/`RequiresNormal`), depth/normal-only chains use a
-  compact 40-byte replay vertex, alpha-test masks are cached across
-  frames (keyed by texture + a content sample) with the mask atlas
-  reused while the set is unchanged, and the G-buffer renders at
-  `AdvanceBufferScale` (Display layout & effects > Advance shaders >
-  Advance buffer scale, default 0.5x of the source framebuffer,
-  0.25-1.0). Lower scale softens buffer edges; alignment is unchanged.
-  The throttled `Advance buffers:` log line reports capture/replay ms,
-  pass count, scale and alpha cache hits.
-- Frame correspondence: recording accumulates until the actual
-  display flip and is snapshotted there, so the G-buffer matches the
-  displayed color frame even when a 30fps game renders across two
-  vblanks. Duplicate presents between flips reuse the same buffers
-  (no replay, no fallback alternation). Alpha masks are mipmapped
-  coverage in the atlas, and sampler3 (depth) is bound nearest while
-  sampler4 (normal) is linear, to keep silhouettes stable in motion.
+  inert when no advance shader is in the chain. The throttled
+  `Advance buffers:` log line reports capture/replay ms and pass count.
 - Splines/beziers and immediate-mode prims are not recorded yet.
+- Tradeoff: HUD/2D is included in the depth wherever it writes depth
+  (most HUD draws disable depth write, leaving scene depth underneath),
+  but never in the normal/material buffers.
 
-If nothing was captured this frame (2D game, software rendering, capture
-overflow before any draw), capture mode falls back to the presentation
-depth passes above. If that also fails, sampler3-6 fall back to the
-source color so shaders still sample something defined.
+## Experimental: capture depth too
+
+**Advance capture depth too (experimental)** in the Advance shaders
+group (per game, default off) additionally forces `sampler3` through
+capture replay instead of the presentation depth attachment (HUD-free
+depth, with the capture auto range in `u_depthParams.zw`). Heavier and
+not needed for the normal buffer, which is always vertex geometry.
 
 ## Raw graphics extraction (planned)
 

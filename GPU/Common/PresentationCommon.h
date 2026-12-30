@@ -281,7 +281,14 @@ protected:
 	double advanceReplayMs_ = 0.0;
 	int advancePassCount_ = 0;
 	bool advanceBuffersNeeded_ = false;
-	bool advanceCaptureMode_ = false;  // experimental GE capture/replay; default presentation depth
+	// Depth (sampler3) always comes from the presentation depth
+	// attachment. Normal/material/vertex-color come from GE capture
+	// replay of the physical vertex geometry. advanceCaptureMode_
+	// (the experimental checkbox) additionally forces depth through
+	// capture instead of presentation.
+	bool advanceCaptureMode_ = false;
+	uint32_t advanceCaptureNeeds_ = 0;  // passes capture replay fills
+	bool advanceAllocatedCaptureDepth_ = false;
 	bool advanceBuffersValid_ = false;
 	// Last presented capture frame prepared into the FBOs above.
 	// Duplicate presents of the same GE frame (30fps game on a 60Hz

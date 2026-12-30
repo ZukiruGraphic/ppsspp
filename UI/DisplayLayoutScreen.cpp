@@ -587,17 +587,11 @@ void DisplayLayoutScreen::CreateViews() {
 	// They run in the same chain as postprocessing shaders (vPostShaderNames).
 	leftColumn->Add(new ItemHeader(gr->T("Advance shaders")));
 	{
-		PopupSliderChoiceFloat *bufferScale = leftColumn->Add(new PopupSliderChoiceFloat(&config.fAdvanceBufferScale, 0.25f, 1.0f, 0.5f, gr->T("Advance buffer scale"), screenManager()));
-		bufferScale->SetHasDropShadow(false);
-		bufferScale->SetLiveUpdate(true);
-		bufferScale->OnChange.Add([](EventParams &e) {
-			NotifyPostChanges();
-		});
-		// Default off: depth/normal are derived from the rendered
-		// framebuffer's depth attachment. On: experimental GE
-		// capture/replay G-buffer (material/vertex color, HUD-free,
-		// but heavier and flicker-prone in motion).
-		CheckBox *captureGBuffer = leftColumn->Add(new CheckBox(&config.bAdvanceCaptureGBuffer, gr->T("Advance capture G-buffer (experimental)")));
+		// Depth always comes from the presentation depth
+		// attachment; normal/material/vertex-color from GE vertex
+		// capture. This checkbox additionally forces depth through
+		// capture too (experimental, HUD-free but heavier).
+		CheckBox *captureGBuffer = leftColumn->Add(new CheckBox(&config.bAdvanceCaptureGBuffer, gr->T("Advance capture depth too (experimental)")));
 		captureGBuffer->OnClick.Add([](EventParams &e) {
 			NotifyPostChanges();
 		});

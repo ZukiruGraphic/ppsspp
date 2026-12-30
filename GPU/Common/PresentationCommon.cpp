@@ -321,7 +321,10 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	// fall back to an assumed ratio of 100.
 	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 	float trackedNear = 0.0f, trackedFar = 0.0f;
-	if (advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
+	// Only forced capture-depth mode reports capture near/far and
+	// the auto range; hybrid mode's depth is presentation depth
+	// and keeps the tracked near/far + (0,1) auto range exactly.
+	if (advanceCaptureMode_ && advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
 		uniforms->depthParams[0] = capture.nearZ;
 		uniforms->depthParams[1] = capture.farZ;
 		// Auto depth range in sampler3.r units (see AdvanceCapture):
@@ -466,24 +469,33 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 		advanceNeeds_ |= needs;
 	}
 	advanceCaptureMode_ = config.bAdvanceCaptureGBuffer;
+	// Hybrid buffers: depth from the presentation depth attachment
+	// (exact, stable), normal/material/vertex-color from capture
+	// replay of the physical GE vertex geometry. Screen-space
+	// normal reconstruction from depth reads as an emboss effect
+	// with shifted chromatic edges, which ruins detail shaders;
+	// the vertex/face normal is the physically accurate buffer.
+	// The experimental checkbox additionally forces depth through
+	// capture. A depth-only chain captures nothing at all.
+	advanceCaptureNeeds_ = advanceCaptureMode_ ? advanceNeeds_
+		: (advanceNeeds_ & (ADVANCE_NEED_NORMAL | ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR));
 	if (advanceBuffersNeeded_) {
 		if (!CompileAdvancePipelines()) {
 			// Keep the chain running; sampler3/4 fall back to the source color.
 			ERROR_LOG(Log::FrameBuf, "Advance depth/normal pipelines failed to compile, buffers disabled");
 			advanceBuffersNeeded_ = false;
-		} else if (advanceCaptureMode_) {
+		} else if (advanceCaptureNeeds_ != 0) {
 			const bool compact = (advanceNeeds_ & (ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR)) == 0;
 			if (!CompileAdvanceGBufferPipeline(compact)) {
-				// Capture unavailable: presentation depth still works.
-				ERROR_LOG(Log::FrameBuf, "Advance G-buffer pipeline failed to compile, using presentation depth");
+				// Capture unavailable: depth still works, normal
+				// falls back to screen-space reconstruction.
+				ERROR_LOG(Log::FrameBuf, "Advance G-buffer pipeline failed to compile, normal falls back to reconstruction");
+				advanceCaptureNeeds_ = 0;
 				advanceCaptureMode_ = false;
 			}
 		}
 	}
-	// Default: no geometry capture at all, only near/far tracking.
-	// Experimental capture mode records GE 3D draws while an advance
-	// shader needs them.
-	AdvanceCaptureSetEnabled(advanceBuffersNeeded_ && advanceCaptureMode_, advanceNeeds_);
+	AdvanceCaptureSetEnabled(advanceBuffersNeeded_ && advanceCaptureNeeds_ != 0, advanceCaptureNeeds_);
 	AdvanceSetDepthTracking(advanceBuffersNeeded_);
 
 	usePostShader_ = true;
@@ -842,6 +854,8 @@ void PresentationCommon::DestroyPostShader() {
 	advanceBufferWidth_ = 0;
 	advanceBufferHeight_ = 0;
 	advanceBuffersNeeded_ = false;
+	advanceCaptureNeeds_ = 0;
+	advanceAllocatedCaptureDepth_ = false;
 	advanceBuffersValid_ = false;
 	advanceGBufferValid_ = false;
 	advancePreparedFrameId_ = 0;
@@ -1298,39 +1312,14 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	uint32_t dominantAddr = 0;
 	int dominantRtW = 0, dominantRtH = 0;
 	capture.DominantTarget(&dominantAddr, &dominantRtW, &dominantRtH);
-	const uint32_t needs = advanceNeeds_ ? advanceNeeds_ : (uint32_t)ADVANCE_NEED_ALL;
-
-	// (Re)allocate only the G-buffer targets the chain samples, each
-	// with its own depth attachment for occlusion during replay. A
-	// DepthTest-only chain used to pay for all four full-size passes.
-	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || advanceAllocatedNeeds_ != needs) {
-		DoRelease(advanceDepthFramebuffer_);
-		DoRelease(advanceNormalFramebuffer_);
-		DoRelease(advanceMaterialFramebuffer_);
-		DoRelease(advanceVertexColorFramebuffer_);
-		if (needs & ADVANCE_NEED_DEPTH) {
-			advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_depth" });
-		}
-		if (needs & ADVANCE_NEED_NORMAL) {
-			advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_normal" });
-		}
-		if (needs & ADVANCE_NEED_MATERIAL) {
-			advanceMaterialFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_material" });
-		}
-		if (needs & ADVANCE_NEED_VCOLOR) {
-			advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
-		}
-		advanceBufferWidth_ = w;
-		advanceBufferHeight_ = h;
-		advanceAllocatedNeeds_ = needs;
-		if (((needs & ADVANCE_NEED_DEPTH) && !advanceDepthFramebuffer_) ||
-				((needs & ADVANCE_NEED_NORMAL) && !advanceNormalFramebuffer_) ||
-				((needs & ADVANCE_NEED_MATERIAL) && !advanceMaterialFramebuffer_) ||
-				((needs & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_)) {
-			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance G-buffer %dx%d", w, h);
-			advanceAllocatedNeeds_ = 0;
-			return false;
-		}
+	const uint32_t needs = advanceCaptureNeeds_ ? advanceCaptureNeeds_ : (uint32_t)ADVANCE_NEED_ALL;
+	// Targets are allocated by PrepareAdvanceBuffersImpl, shared
+	// with the presentation depth pass.
+	if (((needs & ADVANCE_NEED_DEPTH) && !advanceDepthFramebuffer_) ||
+			((needs & ADVANCE_NEED_NORMAL) && !advanceNormalFramebuffer_) ||
+			((needs & ADVANCE_NEED_MATERIAL) && !advanceMaterialFramebuffer_) ||
+			((needs & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_)) {
+		return false;
 	}
 
 	// Pack this frame's alpha-test masks into one atlas so replay stays
@@ -1406,15 +1395,12 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		desc.width = atlasW;
 		desc.height = atlasH;
 		desc.depth = 1;
-		// Mipmapped mask: at half-res replay the level-0 mask aliases
-		// badly under minification (foliage edges shimmer/crawl in
-		// motion). Sampling coverage from mips and discarding at 0.5
-		// keeps cutout silhouettes temporally stable.
-		desc.mipLevels = 0;
-		while ((atlasW >> desc.mipLevels) > 0 && (atlasH >> desc.mipLevels) > 0) {
-			desc.mipLevels++;
-		}
-		desc.generateMips = true;
+		// Replay is full source resolution now, so the alpha test
+		// is evaluated per texel exactly like the color pass:
+		// nearest, no mips. Mip coverage discard flipped cutout
+		// edges in motion.
+		desc.mipLevels = 1;
+		desc.generateMips = false;
 		desc.tag = "advance_alpha_atlas";
 		desc.initData.push_back(atlas.data());
 		advanceAlphaAtlas_ = draw_->CreateTexture(desc);
@@ -1619,10 +1605,7 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 		if (advanceAlphaAtlas_) {
 			draw_->BindTexture(0, advanceAlphaAtlas_);
-			// Linear+mip: coverage-averaged alpha discard (see atlas
-			// creation). Constant-uv verts (opaque/clear texels) have
-			// zero derivatives, so they still sample mip 0 exactly.
-			draw_->BindSamplerStates(0, 1, &samplerLinear_);
+			draw_->BindSamplerStates(0, 1, &samplerNearest_);
 		}
 		draw_->BindVertexBuffer(advanceCaptureBuffer_, 0);
 		draw_->SetScissorRect(0, 0, w, h);
@@ -1651,21 +1634,20 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	if (srcW <= 0 || srcH <= 0) {
 		return;
 	}
-	// Capture mode: G-buffer at a reduced scale (default 0.5x of
-	// the source framebuffer) to cut replay fill. Presentation
-	// mode: full source resolution; the passes are single quads,
-	// and downsampling depth nearest would shimmer at silhouettes
-	// in motion, which is the flicker this mode exists to avoid.
-	// UVs are normalized either way, so alignment/gepeng is unchanged.
-	const float scale = advanceCaptureMode_ ? advanceBufferScale_ : 1.0f;
-	const int w = std::max(16, (int)lroundf(srcW * scale));
-	const int h = std::max(16, (int)lroundf(srcH * scale));
-	// Duplicate present of the same GE frame (capture mode): the
-	// FBOs still hold exactly this frame's buffers. Reuse them
-	// instead of re-preparing from an empty/partial recording.
-	// Presentation mode just re-runs its quad passes; the depth
+	// All advance buffers are full source resolution. The old
+	// capture buffer scale (0.5x) upscaled the normal linearly,
+	// shifting edges by a texel and fringing them; exact texel
+	// alignment with the color frame is the point of the vertex
+	// normal. Replay fill is one quad-sized pass; capture CPU
+	// cost dominates regardless of buffer size.
+	const int w = std::max(16, srcW);
+	const int h = std::max(16, srcH);
+	// Duplicate present of the same GE frame: the FBOs still hold
+	// exactly this frame's buffers. Reuse them instead of
+	// re-preparing from an empty/partial recording. Depth-only
+	// chains (no capture) just re-run the quad pass; the depth
 	// attachment it reads is the displayed frame's own.
-	const uint64_t frameId = advanceCaptureMode_ ? AdvanceCaptureGetFrame().frameId : 0;
+	const uint64_t frameId = advanceCaptureNeeds_ != 0 ? AdvanceCaptureGetFrame().frameId : 0;
 	if (frameId != 0 && frameId == advancePreparedFrameId_ && w == advancePreparedWidth_ &&
 			h == advancePreparedHeight_ && advanceNeeds_ == advancePreparedNeeds_) {
 		advanceBuffersValid_ = advancePreparedValid_;
@@ -1682,70 +1664,108 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 }
 
 void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h) {
-	if (!advanceCaptureMode_) {
-		// Default: presentation depth. No capture, no replay; the
-		// passes below read the source framebuffer's own depth.
-		if ((advanceLogCounter_++ % 120) == 0) {
-			float trackedNear = 0.0f, trackedFar = 0.0f;
-			const bool tracked = AdvanceGetTrackedNearFar(&trackedNear, &trackedFar);
-			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=presentation needs=%u buf=%dx%d near=%.3f far=%.3f tracked=%d",
-				advanceNeeds_, w, h, tracked ? trackedNear : 1.0f, tracked ? trackedFar : 100.0f, tracked ? 1 : 0);
+	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
+	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
+	const bool captureDepth = advanceCaptureMode_ && (advanceCaptureNeeds_ & ADVANCE_NEED_DEPTH) != 0;
+
+	// Allocate every target the chain samples, once, shared by the
+	// capture replay and the presentation depth pass. All buffers
+	// are full source resolution so texels line up exactly with
+	// the color frame: a half-res normal upscaled linearly shifts
+	// edges and fringes them, which is the emboss look the vertex
+	// normal exists to avoid. Capture targets carry a depth
+	// attachment for replay occlusion; the presentation depth
+	// target does not need one.
+	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ ||
+			advanceAllocatedNeeds_ != advanceNeeds_ ||
+			advanceAllocatedCaptureDepth_ != captureDepth) {
+		DoRelease(advanceDepthFramebuffer_);
+		DoRelease(advanceNormalFramebuffer_);
+		DoRelease(advanceMaterialFramebuffer_);
+		DoRelease(advanceVertexColorFramebuffer_);
+		if (needDepth || (needNormal && advanceCaptureNeeds_ == 0)) {
+			advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, captureDepth, "advance_depth" });
 		}
-	} else {
-	// Experimental capture mode: G-buffer replayed from captured GE
-	// 3D draws, presentation depth as fallback when capture is empty.
-	const double replayStart = time_now_d();
-	const bool gbufferOk = PrepareAdvanceGBuffer(w, h);
-	advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
-	if ((advanceLogCounter_++ % 120) == 0) {
-		const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
-		const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
-		INFO_LOG(Log::FrameBuf, "Advance buffers: gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x fallback=%s needs=%u passes=%d scale=%.2f buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d colormask=%d behind=%d autorange=%.3f..%.3f",
-			gbufferOk ? 1 : 0, capture.recordedDraws, capture.skippedDraws,
-			capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
-			capture.vertCount(), capture.insideVerts,
-			capture.cameraHack ? 1 : 0, capture.noNormalVerts, capture.faceNormalTris,
-			capture.alphaDraws, capture.alphaTextures.size(), capture.alphaSkipped,
-			capture.empty() ? 0 : capture.DominantFramebufAddr(),
-			gbufferOk ? "none" : "phase2a-display-depth",
-			advanceNeeds_, advancePassCount_, advanceBufferScale_, w, h,
-			captureMs, advanceReplayMs_,
-			capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
-			capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId,
-			capture.culledTris, capture.extendedPrims, capture.skippedColorMask, capture.behindTris,
-			capture.depthAutoNear, capture.depthAutoFar);
+		if (needNormal) {
+			advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_normal" });
+		}
+		if (advanceNeeds_ & ADVANCE_NEED_MATERIAL) {
+			advanceMaterialFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_material" });
+		}
+		if (advanceNeeds_ & ADVANCE_NEED_VCOLOR) {
+			advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
+		}
+		advanceBufferWidth_ = w;
+		advanceBufferHeight_ = h;
+		advanceAllocatedNeeds_ = advanceNeeds_;
+		advanceAllocatedCaptureDepth_ = captureDepth;
+		if ((needDepth && !advanceDepthFramebuffer_) ||
+				(needNormal && !advanceNormalFramebuffer_) ||
+				((advanceNeeds_ & ADVANCE_NEED_MATERIAL) && !advanceMaterialFramebuffer_) ||
+				((advanceNeeds_ & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_)) {
+			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance buffers %dx%d", w, h);
+			advanceAllocatedNeeds_ = 0;
+			return;
+		}
 	}
-	if (gbufferOk) {
+
+	// Capture replay fills normal/material/vertex-color (and depth
+	// only in the experimental forced-capture mode) from the
+	// physical GE vertex geometry.
+	bool gbufferOk = false;
+	if (advanceCaptureNeeds_ != 0) {
+		const double replayStart = time_now_d();
+		gbufferOk = PrepareAdvanceGBuffer(w, h);
+		advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
+		if ((advanceLogCounter_++ % 120) == 0) {
+			const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+			const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
+			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=%s gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x needs=%u captureNeeds=%u passes=%d buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d colormask=%d behind=%d",
+				captureDepth ? "capture-depth" : "hybrid", gbufferOk ? 1 : 0,
+				capture.recordedDraws, capture.skippedDraws,
+				capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
+				capture.vertCount(), capture.insideVerts,
+				capture.cameraHack ? 1 : 0, capture.noNormalVerts, capture.faceNormalTris,
+				capture.alphaDraws, capture.alphaTextures.size(), capture.alphaSkipped,
+				capture.empty() ? 0 : capture.DominantFramebufAddr(),
+				advanceNeeds_, advanceCaptureNeeds_, advancePassCount_, w, h,
+				captureMs, advanceReplayMs_,
+				capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
+				capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId,
+				capture.culledTris, capture.extendedPrims, capture.skippedColorMask, capture.behindTris);
+		}
+		if (captureDepth && gbufferOk) {
+			return;  // Experimental mode: capture filled everything.
+		}
+	} else if ((advanceLogCounter_++ % 120) == 0) {
+		float trackedNear = 0.0f, trackedFar = 0.0f;
+		const bool tracked = AdvanceGetTrackedNearFar(&trackedNear, &trackedFar);
+		INFO_LOG(Log::FrameBuf, "Advance buffers: mode=presentation needs=%u buf=%dx%d near=%.3f far=%.3f tracked=%d",
+			advanceNeeds_, w, h, tracked ? trackedNear : 1.0f, tracked ? trackedFar : 100.0f, tracked ? 1 : 0);
+	}
+
+	// Depth: presentation depth attachment, exactly as before.
+	// Also runs when capture produced no normal, so the fallback
+	// reconstruction below has a depth buffer to read.
+	const bool fallbackNormal = needNormal && !gbufferOk;
+	if (!needDepth && !fallbackNormal) {
 		return;
-	}
 	}
 	if (!srcFramebuffer_) {
 		// Texture source (software rendering / video): no depth attachment.
 		return;
 	}
-	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
-	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
-	if (!needDepth && !needNormal) {
-		return;  // Material/vcolor only: placeholders bind in BindAdvanceSamplers.
-	}
-	if (!advanceDepthPipeline_ || (needNormal && !advanceNormalPipeline_)) {
+	if (!advanceDepthPipeline_ || (fallbackNormal && !advanceNormalPipeline_)) {
 		return;
 	}
-	// The normal pass reads the depth buffer, so depth is allocated
-	// whenever either is needed.
-	if (w != advanceBufferWidth_ || h != advanceBufferHeight_ || !advanceDepthFramebuffer_ ||
-			(needNormal && !advanceNormalFramebuffer_)) {
-		DoRelease(advanceDepthFramebuffer_);
-		DoRelease(advanceNormalFramebuffer_);
+	if (!advanceDepthFramebuffer_) {
+		// Allocated only when depth is sampled or capture is off;
+		// a capture chain that suddenly needs the fallback gets it
+		// here. (Allocation signature above covers the common case
+		// because captureNeeds==0 is part of the needs signature
+		// only through advanceNeeds_; be safe and allocate lazily.)
 		advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_depth" });
-		if (needNormal) {
-			advanceNormalFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "advance_normal" });
-		}
-		advanceBufferWidth_ = w;
-		advanceBufferHeight_ = h;
-		advanceAllocatedNeeds_ = 0;  // G-buffer path must re-check its targets.
-		if (!advanceDepthFramebuffer_ || (needNormal && !advanceNormalFramebuffer_)) {
-			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance depth/normal buffers %dx%d", w, h);
+		if (!advanceDepthFramebuffer_) {
 			return;
 		}
 	}
@@ -1767,12 +1787,15 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 	draw_->BindVertexBuffer(vdata_, vertsOffset);
 	draw_->Draw(4, 0);
+	advanceBuffersValid_ = true;
 
-	if (!needNormal) {
-		advanceBuffersValid_ = true;
+	if (!fallbackNormal) {
 		return;
 	}
-	// Pass 2: linearized depth -> screen-space normal.
+	// Fallback only (capture empty/failed): linearized depth ->
+	// screen-space normal. The normal buffer normally comes from
+	// capture replay above; reconstruction is the emboss-looking
+	// approximation and must not replace the vertex normal.
 	draw_->BindFramebufferAsRenderTarget(advanceNormalFramebuffer_, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "AdvanceNormal");
 	draw_->SetViewport(viewport);
 	draw_->SetScissorRect(0, 0, w, h);
@@ -1785,8 +1808,6 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 	draw_->BindVertexBuffer(vdata_, vertsOffset);
 	draw_->Draw(4, 0);
-
-	advanceBuffersValid_ = true;
 }
 
 void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler) {
@@ -1796,12 +1817,13 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	// Bind only the passes that were actually replayed; everything
 	// else gets the source color placeholder so shaders still sample
 	// something defined.
-	if (advanceBuffersValid_ && (advanceNeeds_ & ADVANCE_NEED_DEPTH) && advanceDepthFramebuffer_) {
+	const bool captureDepth = advanceCaptureMode_ && (advanceCaptureNeeds_ & ADVANCE_NEED_DEPTH) != 0;
+	if (((captureDepth ? advanceGBufferValid_ : advanceBuffersValid_)) && (advanceNeeds_ & ADVANCE_NEED_DEPTH) && advanceDepthFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 3, Draw::Aspect::COLOR_BIT, 0);
 	} else {
 		BindSource(3, false);
 	}
-	if (advanceBuffersValid_ && (advanceNeeds_ & ADVANCE_NEED_NORMAL) && advanceNormalFramebuffer_) {
+	if ((advanceGBufferValid_ || advanceBuffersValid_) && (advanceNeeds_ & ADVANCE_NEED_NORMAL) && advanceNormalFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceNormalFramebuffer_, 4, Draw::Aspect::COLOR_BIT, 0);
 	} else {
 		BindSource(4, false);
@@ -1816,14 +1838,15 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	} else {
 		BindSource(6, false);
 	}
-	// Buffers may be below source resolution. Normal upscales
-	// linearly (smooth), but depth must not: linear interpolation
-	// across a silhouette invents mid-depth halos that swim in
-	// motion. Nearest depth is blockier and temporally stable.
+	// All buffers are full source resolution and sampled nearest:
+	// linear interpolation across a silhouette blends two surfaces'
+	// normals into a chromatic fringe shifted off the edge (the
+	// emboss look), and invents mid-depth halos that swim.
+	(void)sampler;
 	draw_->BindSamplerStates(3, 1, &samplerNearest_);
-	draw_->BindSamplerStates(4, 1, &samplerLinear_);
-	draw_->BindSamplerStates(5, 1, &sampler);
-	draw_->BindSamplerStates(6, 1, &sampler);
+	draw_->BindSamplerStates(4, 1, &samplerNearest_);
+	draw_->BindSamplerStates(5, 1, &samplerNearest_);
+	draw_->BindSamplerStates(6, 1, &samplerNearest_);
 }
 
 void PresentationCommon::UpdateUniforms(bool hasVideo) {
