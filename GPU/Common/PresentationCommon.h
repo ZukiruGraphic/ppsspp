@@ -219,7 +219,7 @@ protected:
 	// GE 3D draws into a G-buffer instead.
 	bool CompileAdvancePipelines();
 	bool CompileAdvanceGBufferPipeline(bool compact);
-	bool PrepareAdvanceGBuffer(int w, int h);
+	bool PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptureFrame &capture);
 	void PrepareAdvanceBuffers(int vertsOffset);
 	void PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h);
 	void BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw::SamplerState *sampler);

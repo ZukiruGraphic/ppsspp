@@ -319,19 +319,20 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 	// lightweight per-frame tracking in presentation-depth mode.
 	// Only when neither has seen a 3D prim yet does linearization
 	// fall back to an assumed ratio of 100.
-	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
+	float capNear = 0.0f, capFar = 0.0f, capAutoNear = 0.0f, capAutoFar = 1.0f;
+	AdvanceCapturePresentedDepthParams(&capNear, &capFar, &capAutoNear, &capAutoFar);
 	float trackedNear = 0.0f, trackedFar = 0.0f;
 	// Only forced capture-depth mode reports capture near/far and
 	// the auto range; hybrid mode's depth is presentation depth
 	// and keeps the tracked near/far + (0,1) auto range exactly.
-	if (advanceCaptureMode_ && advanceGBufferValid_ && capture.nearZ > 0.0f && capture.farZ > capture.nearZ) {
-		uniforms->depthParams[0] = capture.nearZ;
-		uniforms->depthParams[1] = capture.farZ;
+	if (advanceCaptureMode_ && advanceGBufferValid_ && capNear > 0.0f && capFar > capNear) {
+		uniforms->depthParams[0] = capNear;
+		uniforms->depthParams[1] = capFar;
 		// Auto depth range in sampler3.r units (see AdvanceCapture):
 		// shaders can normalize by this instead of fixed 0..1 when
 		// the game's far plane compresses the scene near 1.
-		uniforms->depthParams[2] = capture.depthAutoNear;
-		uniforms->depthParams[3] = capture.depthAutoFar;
+		uniforms->depthParams[2] = capAutoNear;
+		uniforms->depthParams[3] = capAutoFar;
 	} else if (AdvanceGetTrackedNearFar(&trackedNear, &trackedFar)) {
 		uniforms->depthParams[0] = trackedNear;
 		uniforms->depthParams[1] = trackedFar;
@@ -1301,10 +1302,9 @@ bool PresentationCommon::CompileAdvanceGBufferPipeline(bool compact) {
 	return pipelineSlot != nullptr;
 }
 
-bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
+bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptureFrame &capture) {
 	advanceGBufferValid_ = false;
 	advancePassCount_ = 0;
-	const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 	const bool compact = capture.compact();
 	if (capture.empty() || !CompileAdvanceGBufferPipeline(compact)) {
 		return false;
@@ -1573,8 +1573,14 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 	ShaderInfo dummy{};
 	PostShaderUniforms uniforms;
 	CalculatePostShaderUniforms(w, h, w, h, &dummy, &uniforms);
-	// Clip z mapping: GL wants [-w, w], Vulkan/D3D11 want [0, w].
-	const bool depthMinusOneToOne = lang_ != GLSL_VULKAN && lang_ != HLSL_D3D11;
+	// Clip z mapping: replay z is GE depth normalized to [0, w].
+	// Backends with a [-w, w] clip range need it remapped; Vulkan,
+	// D3D11 and OpenGL with clip control (GL_ARB/EXT_clip_control,
+	// which PPSSPP enables whenever available) already clip to
+	// [0, w]. Ask the backend instead of guessing from the shader
+	// language: assuming GL always wants [-w, w] put the near clip
+	// plane at GE depth 0.5 on clip-control drivers.
+	const bool depthMinusOneToOne = draw_->GetShaderLanguageDesc().depthMinusOneToOne;
 	uniforms.setting[1] = depthMinusOneToOne ? 2.0f : 1.0f;
 	uniforms.setting[2] = depthMinusOneToOne ? -1.0f : 0.0f;
 
@@ -1599,9 +1605,21 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h) {
 		advancePassCount_++;
 		uniforms.setting[0] = pass.mode;
 		draw_->BindFramebufferAsRenderTarget(pass.fbo,
-			{ Draw::RPAction::CLEAR, Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, pass.clearColor, 1.0f, 0, pass.tag }, pass.tag);
+			{ Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, pass.clearColor, 1.0f, 0, pass.tag }, pass.tag);
 		draw_->SetViewport(Draw::Viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f});
+		draw_->SetScissorRect(0, 0, w, h);
+		// Bind the pipeline BEFORE clearing: it sets depth write on.
+		// glClear of the depth buffer is masked by the depth write
+		// mask, and the GE color pass routinely leaves it off (last
+		// draw a depth-write-disabled overlay/HUD); the thin3d GL
+		// queue runner does not restore it between passes. Clearing
+		// first therefore silently kept the previous frame's replay
+		// depth, and the current ground depth-failed against where
+		// it was a frame ago: clear-purple patches that grew while
+	// walking forward and healed standing still (LESS_EQUAL).
+		// That was the village normal flicker, on phone and Linux.
 		draw_->BindPipeline(pipeline);
+		draw_->Clear(Draw::Aspect::COLOR_BIT | Draw::Aspect::DEPTH_BIT, pass.clearColor, 1.0f, 0);
 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 		if (advanceAlphaAtlas_) {
 			draw_->BindTexture(0, advanceAlphaAtlas_);
@@ -1647,7 +1665,7 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 	// re-preparing from an empty/partial recording. Depth-only
 	// chains (no capture) just re-run the quad pass; the depth
 	// attachment it reads is the displayed frame's own.
-	const uint64_t frameId = advanceCaptureNeeds_ != 0 ? AdvanceCaptureGetFrame().frameId : 0;
+	const uint64_t frameId = advanceCaptureNeeds_ != 0 ? AdvanceCapturePresentedFrameId() : 0;
 	if (frameId != 0 && frameId == advancePreparedFrameId_ && w == advancePreparedWidth_ &&
 			h == advancePreparedHeight_ && advanceNeeds_ == advancePreparedNeeds_) {
 		advanceBuffersValid_ = advancePreparedValid_;
@@ -1664,6 +1682,14 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 }
 
 void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h) {
+	// The advance FBOs were bound as sampler3..6 by the previous
+	// present's post pass. Rendering into a framebuffer whose color
+	// texture is still bound as a sampler is a feedback loop
+	// (undefined in GL/Vulkan), so unbind before any advance pass
+	// renders into them; the post pass rebinds them afterwards.
+	for (int slot = 3; slot <= 6; slot++) {
+		draw_->BindTexture(slot, nullptr);
+	}
 	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
 	const bool needNormal = (advanceNeeds_ & ADVANCE_NEED_NORMAL) != 0;
 	const bool captureDepth = advanceCaptureMode_ && (advanceCaptureNeeds_ & ADVANCE_NEED_DEPTH) != 0;
@@ -1714,11 +1740,14 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 	// physical GE vertex geometry.
 	bool gbufferOk = false;
 	if (advanceCaptureNeeds_ != 0) {
+		// Copy the presented snapshot out under its lock: replay
+		// below iterates these vectors on the render thread while
+		// the CPU thread flips/clears/records the next frame.
+		const AdvanceCaptureFrame capture = AdvanceCaptureSnapshot();
 		const double replayStart = time_now_d();
-		gbufferOk = PrepareAdvanceGBuffer(w, h);
+		gbufferOk = PrepareAdvanceGBuffer(w, h, capture);
 		advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
 		if ((advanceLogCounter_++ % 120) == 0) {
-			const AdvanceCaptureFrame &capture = AdvanceCaptureGetFrame();
 			const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
 			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=%s gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x needs=%u captureNeeds=%u passes=%d buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d colormask=%d behind=%d",
 				captureDepth ? "capture-depth" : "hybrid", gbufferOk ? 1 : 0,

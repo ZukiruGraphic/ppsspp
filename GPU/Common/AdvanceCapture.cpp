@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 
 #include "Common/Log.h"
@@ -23,14 +25,14 @@
 #include "GPU/Common/VertexDecoderCommon.h"
 #include "GPU/Common/VertexReader.h"
 
-static bool g_advanceCaptureEnabled = false;
-static uint32_t g_advanceNeeds = ADVANCE_NEED_ALL;
+static std::atomic<bool> g_advanceCaptureEnabled{false};
+static std::atomic<uint32_t> g_advanceNeeds{ADVANCE_NEED_ALL};
 // Presentation-depth mode near/far tracking (see AdvanceCapture.h).
-static bool g_advanceDepthTracking = false;
-static float g_trackedNearRecording = 0.0f;
-static float g_trackedFarRecording = 0.0f;
-static float g_trackedNearPresented = 0.0f;
-static float g_trackedFarPresented = 0.0f;
+static std::atomic<bool> g_advanceDepthTracking{false};
+static std::atomic<float> g_trackedNearRecording{0.0f};
+static std::atomic<float> g_trackedFarRecording{0.0f};
+static std::atomic<float> g_trackedNearPresented{0.0f};
+static std::atomic<float> g_trackedFarPresented{0.0f};
 // Recording accumulates GE draws until the display flip that shows
 // the frame they produced; presented is that snapshot. Clearing the
 // recording per host frame (vblank) split a 30fps game's frame into
@@ -40,6 +42,11 @@ static float g_trackedFarPresented = 0.0f;
 static AdvanceCaptureFrame g_recordingFrame;
 static AdvanceCaptureFrame g_presentedFrame;
 static uint64_t g_flipCounter = 0;
+static std::atomic<uint64_t> g_presentedFrameId{0};
+// Guards g_presentedFrame (flip swap on CPU thread vs snapshot copy on
+// render thread) and, in AdvanceCaptureSetEnabled, the recording clear
+// against a record in progress. Recording itself is CPU-thread only.
+static std::mutex g_presentedMutex;
 
 static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	// Clear in place: assigning a fresh frame freed the vertex vectors
@@ -89,30 +96,37 @@ static constexpr size_t MAX_CAPTURE_VERTS = 327680;
 
 void AdvanceCaptureSetEnabled(bool enabled, uint32_t needs) {
 	needs = needs ? needs : (uint32_t)ADVANCE_NEED_ALL;
-	if (enabled != g_advanceCaptureEnabled) {
+	const bool wasEnabled = g_advanceCaptureEnabled.load();
+	const uint32_t oldNeeds = g_advanceNeeds.load();
+	if (enabled != wasEnabled) {
 		INFO_LOG(Log::FrameBuf, "AdvanceCapture %s", enabled ? "enabled" : "disabled");
 	}
-	if (enabled && (!g_advanceCaptureEnabled || needs != g_advanceNeeds)) {
+	// Publish the flag first so a record in progress on the CPU thread
+	// stops at the next prim, then clear under the lock that also
+	// serializes AdvanceCaptureRecordPrim.
+	g_advanceCaptureEnabled = enabled;
+	g_advanceNeeds = needs;
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	if (enabled && (!wasEnabled || needs != oldNeeds)) {
 		// Fresh recording: a partial frame, or verts in the other
 		// layout (compact vs full), would corrupt the snapshot.
 		ClearCaptureFrame(g_recordingFrame);
 	}
-	g_advanceCaptureEnabled = enabled;
-	g_advanceNeeds = needs;
 	if (!enabled) {
 		// Release the big buffers; the alpha mask cache is kept so
 		// re-enabling a test shader doesn't re-decode every texture.
 		g_recordingFrame = AdvanceCaptureFrame();
 		g_presentedFrame = AdvanceCaptureFrame();
+		g_presentedFrameId = 0;
 	}
 }
 
 bool AdvanceCaptureEnabled() {
-	return g_advanceCaptureEnabled;
+	return g_advanceCaptureEnabled.load();
 }
 
 uint32_t AdvanceCaptureNeeds() {
-	return g_advanceNeeds;
+	return g_advanceNeeds.load();
 }
 
 void AdvanceCaptureBeginFrame() {
@@ -122,13 +136,25 @@ void AdvanceCaptureBeginFrame() {
 }
 
 void AdvanceCaptureFlip() {
-	if (g_advanceDepthTracking && g_trackedNearRecording > 0.0f) {
-		g_trackedNearPresented = g_trackedNearRecording;
-		g_trackedFarPresented = g_trackedFarRecording;
+	if (g_advanceDepthTracking.load() && g_trackedNearRecording.load() > 0.0f) {
+		g_trackedNearPresented = g_trackedNearRecording.load();
+		g_trackedFarPresented = g_trackedFarRecording.load();
 	}
 	g_trackedNearRecording = 0.0f;
 	g_trackedFarRecording = 0.0f;
-	if (!g_advanceCaptureEnabled) {
+	if (!g_advanceCaptureEnabled.load()) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	// Hold the last good snapshot over an empty recording. With
+	// frameskip the skipped GE frame records nothing (its prims never
+	// reach SubmitPrim), and a flip landing on it would present an
+	// all-clear purple normal buffer alternating with the full one.
+	// The displayed color frame is still the previous one then, so
+	// its normal buffer is the correct one to keep showing.
+	if ((g_recordingFrame.empty() || g_recordingFrame.insideVerts == 0) &&
+			!g_presentedFrame.empty() && g_presentedFrame.insideVerts > 0) {
+		ClearCaptureFrame(g_recordingFrame);
 		return;
 	}
 	// Auto depth range from the recording's linear-depth histogram:
@@ -169,13 +195,30 @@ void AdvanceCaptureFlip() {
 		}
 	}
 	// Swap capacities along with contents so neither side reallocs.
+	// Under g_presentedMutex: the render thread copies the snapshot
+	// out under the same lock (AdvanceCaptureSnapshot), so it can
+	// never observe the swap/clear/recording overwrite mid-replay.
 	std::swap(g_recordingFrame, g_presentedFrame);
 	ClearCaptureFrame(g_recordingFrame);
 	g_presentedFrame.frameId = ++g_flipCounter;
+	g_presentedFrameId = g_presentedFrame.frameId;
 }
 
-const AdvanceCaptureFrame &AdvanceCaptureGetFrame() {
+AdvanceCaptureFrame AdvanceCaptureSnapshot() {
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
 	return g_presentedFrame;
+}
+
+uint64_t AdvanceCapturePresentedFrameId() {
+	return g_presentedFrameId.load();
+}
+
+void AdvanceCapturePresentedDepthParams(float *nearZ, float *farZ, float *autoNear, float *autoFar) {
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	*nearZ = g_presentedFrame.nearZ;
+	*farZ = g_presentedFrame.farZ;
+	*autoNear = g_presentedFrame.depthAutoNear;
+	*autoFar = g_presentedFrame.depthAutoFar;
 }
 
 void AdvanceCaptureFrame::DominantTarget(uint32_t *addr, int *rtWidth, int *rtHeight) const {
@@ -288,11 +331,11 @@ void AdvanceSetDepthTracking(bool enabled) {
 }
 
 bool AdvanceDepthTrackingEnabled() {
-	return g_advanceDepthTracking;
+	return g_advanceDepthTracking.load();
 }
 
 void AdvanceNoteDepthPrim() {
-	if (!g_advanceDepthTracking || g_trackedNearRecording > 0.0f) {
+	if (!g_advanceDepthTracking.load() || g_trackedNearRecording.load() > 0.0f) {
 		return;
 	}
 	// Only a depth-writing, color-writing 3D prim carries the scene
@@ -719,7 +762,7 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	if (!dec || vertexCount <= 0) {
 		return;
 	}
-	const uint32_t needs = g_advanceNeeds;
+	const uint32_t needs = g_advanceNeeds.load();
 	const bool needDepth = (needs & ADVANCE_NEED_DEPTH) != 0;
 	const bool needNormal = (needs & ADVANCE_NEED_NORMAL) != 0;
 	const bool needMaterial = (needs & ADVANCE_NEED_MATERIAL) != 0;
@@ -932,6 +975,20 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		const float screenY = clip[1] * recipW * vpScaleY + vpCenterY - gstate.getOffsetY();
 		const float ndcX = ((screenX + rtOffsetX) / (float)rtWidth) * 2.0f - 1.0f;
 		const float ndcY = ((screenY + rtOffsetY) / (float)rtHeight) * 2.0f - 1.0f;
+		// Homogeneous replay clip x/y, computed affine in clip coords
+		// WITHOUT dividing by w. The ndcX * w form above is the same
+		// algebra, but for a vertex near or behind the near plane
+		// (w ~ 0 or negative, routine for foreground ground extending
+		// under the camera) clip/w explodes and multiplying back by w
+		// loses all float precision: the triangle smeared across the
+		// screen as a huge facing-normal polygon covering the ground,
+		// flipping coverage in motion (the village normal flicker).
+		// ndcX * w = clip[0] * (2*vpScaleX/rtWidth)
+		//          + w * (2*(vpCenterX - offsetX + rtOffsetX)/rtWidth - 1).
+		const float replayClipX = clip[0] * (2.0f * vpScaleX / (float)rtWidth) +
+			w * (2.0f * (vpCenterX - gstate.getOffsetX() + rtOffsetX) / (float)rtWidth - 1.0f);
+		const float replayClipY = clip[1] * (2.0f * vpScaleY / (float)rtHeight) +
+			w * (2.0f * (vpCenterY - gstate.getOffsetY() + rtOffsetY) / (float)rtHeight - 1.0f);
 
 		// Replay clip z (homogeneous, i.e. already multiplied by w).
 		// GE depth = clipZ/w * vpZScale + vpZCenter, so GE depth * w
@@ -1030,8 +1087,8 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		}
 
 		AdvanceCaptureVertex v{};
-		v.clip[0] = ndcX * w;
-		v.clip[1] = ndcY * w;
+		v.clip[0] = replayClipX;
+		v.clip[1] = replayClipY;
 		v.clip[2] = replayClipZ;
 		v.clip[3] = w;
 		v.normal[0] = viewNormal[0];
@@ -1398,7 +1455,16 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveType prim,
 	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise,
 	bool extended) {
-	if (!g_advanceCaptureEnabled) {
+	if (!g_advanceCaptureEnabled.load()) {
+		return;
+	}
+	// Serialize against AdvanceCaptureSetEnabled clearing the
+	// recording from the render thread on a config change, and
+	// against the flip swap. Uncontended in steady state: flip and
+	// record are both CPU-thread, the snapshot copy is the only
+	// render-thread holder and it is one memcpy per present.
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	if (!g_advanceCaptureEnabled.load()) {
 		return;
 	}
 	if (extended) {

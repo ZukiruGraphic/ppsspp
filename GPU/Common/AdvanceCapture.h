@@ -170,4 +170,15 @@ void AdvanceCaptureRecordPrim(const void *verts, const void *inds, GEPrimitiveTy
 	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise,
 	bool extended = false);
 
-const AdvanceCaptureFrame &AdvanceCaptureGetFrame();
+// Threading: capture recording and AdvanceCaptureFlip run on the CPU
+// thread; presentation replay runs on the render thread. The presented
+// snapshot must therefore be copied out under a lock, never read by
+// reference: the next flip swaps and clears the very vectors a replay
+// in progress is iterating, which tore the normal buffer into
+// partial/empty purple frames in motion. At the pre-optimization 2fps
+// the threads effectively serialized and this never showed; making
+// capture cheap let the CPU run ahead into the replay.
+AdvanceCaptureFrame AdvanceCaptureSnapshot();
+uint64_t AdvanceCapturePresentedFrameId();
+// Near/far + auto range of the presented snapshot, for uniforms.
+void AdvanceCapturePresentedDepthParams(float *nearZ, float *farZ, float *autoNear, float *autoFar);
