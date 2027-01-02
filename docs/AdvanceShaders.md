@@ -124,8 +124,12 @@ back to the original color where it is 0, as AdvanceSunRelight and
 AdvanceSSR do. Distant geometry that does write depth (the mountain
 ring around a village) is a physical object, not sky: it keeps its
 normal/material/vcolor however far it is, and dirlight may light it.
-Only true sky/cubemap (no depth write, or through/clear mode) reads
-0. Presentation depth (sampler3) is not reclassified.
+Only true sky/cubemap reads 0: no depth write, through/clear mode,
+or a translucent textured layer (alpha blending with an alpha test
+that passes every texel, e.g. GEQUAL ref 0 — the MHP2G village sky
+dome is textured, depth-writing geometry of exactly that kind, and
+its texture alpha is the coverage the color pass blends with).
+Presentation depth (sampler3) is not reclassified.
 Normal debug views display sky as black.
 
 `u_depthParams` is `(near, far, autoNear, autoFar)`. Near/far are the

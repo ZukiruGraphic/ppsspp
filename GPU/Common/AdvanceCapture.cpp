@@ -1065,6 +1065,28 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		return;
 	}
 	const bool hasVertexColor = (vertTypeID & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
+	// Translucent textured layers: alpha blending with an alpha test
+	// that passes every texel (GEQUAL ref 0, or ALWAYS) means the
+	// texture alpha is the coverage, and the color pass blends the
+	// layer over what is behind it. The sky dome in the MHP2G
+	// village is exactly this (textured, depth-writing, alpha test
+	// GEQUAL ref 0, texture alpha 0..222 with 93% of texels below
+	// half), as are its haze bands; capturing them filled the
+	// normal/vcolor buffers with opaque slabs over the sky, because
+	// the alpha mask quite correctly discarded nothing under that
+	// test. The mountain ring behind them is a different draw
+	// (alpha test GEQUAL ref 128, opaque texture) and stays. Like
+	// no-depth-write draws, a translucent layer is not the occluding
+	// physical surface, so it stays out of the G-buffer and sky
+	// reads vec4(0). Cutout draws (ref above 0) are unaffected.
+	if (gstate.isAlphaBlendEnabled() && gstate.isTextureMapEnabled() && gstate.isTextureAlphaUsed() &&
+			gstate.isAlphaTestEnabled() &&
+			(gstate.getAlphaTestFunction() == GE_COMP_ALWAYS ||
+				(gstate.getAlphaTestFunction() == GE_COMP_GEQUAL && gstate.getAlphaTestRef() == 0))) {
+		frame.skippedDraws++;
+		frame.skippedBlended++;
+		return;
+	}
 	if (gstate.isAlphaBlendEnabled()) {
 		const bool identityBlend = gstate.getBlendFuncA() == GE_SRCBLEND_FIXA && gstate.getFixA() == 0xFFFFFF &&
 			gstate.getBlendFuncB() == GE_DSTBLEND_FIXB && gstate.getFixB() == 0;
@@ -1560,9 +1582,10 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 			return;
 		}
 		// No backdrop/sky reclassification here: true sky and
-		// cubemap shells draw without depth write (or in
-		// through/clear mode) and are already excluded at prim
-		// level above, so replay leaves the vec4(0) clear there
+		// cubemap shells are already excluded at prim level above
+		// (no depth write, through/clear mode, or a translucent
+		// textured layer whose alpha test passes every texel), so
+		// replay leaves the vec4(0) clear there
 		// and sampler4/5/6 read 0. Distant depth-writing
 		// geometry (the mountain ring around a village) is a
 		// physical object and keeps its normal/material/vcolor,
