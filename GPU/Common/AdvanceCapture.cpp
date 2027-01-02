@@ -738,10 +738,16 @@ static void AlphaCacheInsert(uint64_t key, AdvanceAlphaCacheEntry entry) {
 
 // Returns alphaTexIndex for the current draw (-1 none, -2 discard all).
 static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV, bool forceAlphaMask = false) {
-	// forceAlphaMask (ui_mask): blended UI without an alpha test
-	// still has transparent texels that must not mask; decode the
-	// alpha plane with a greater-than-zero test.
-	const bool forced = forceAlphaMask && gstate.isAlphaBlendEnabled() && !gstate.isAlphaTestEnabled();
+	// Blended textured draws without an alpha test (ui_mask, and
+	// grass/flower cutout quads in quest areas) still have
+	// transparent texels: the color pass blends them away, but
+	// capture replayed the quad solid, so normal/vcolor showed
+	// ghost rectangles and SSR/SSAO painted the whole quad.
+	// Decode the alpha plane with a greater-than-zero test so
+	// replay discards exactly the transparent texels. Opaque
+	// blended geometry (texture alpha 255) masks all-pass and
+	// is cached, so it costs one decode per texture.
+	const bool forced = (forceAlphaMask || gstate.isAlphaBlendEnabled()) && !gstate.isAlphaTestEnabled();
 	if (!hasUV || !gstate.isTextureMapEnabled() || !gstate.isTextureAlphaUsed() ||
 			(!gstate.isAlphaTestEnabled() && !forced)) {
 		return -1;
