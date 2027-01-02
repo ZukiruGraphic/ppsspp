@@ -58,6 +58,15 @@ post shader settings.
 |---|---|
 | `sampler0` | chain input (previous pass output) |
 | `sampler1` | original frame color |
+
+Sample effect shaders composite onto `sampler0` (chain input), never
+`sampler1`, so enabling several advance shaders stacks their effects
+in chain order; the ui_mask restore also returns the chain input.
+SSR reflects the chain input too, fades reflection on curved entity
+normals, and rejects self-hits / discontinuous thin-geometry hits so
+characters do not look stretched. SSAO weights both receiver and
+occluder by alpha-cutout coverage (normal-alpha fraction nearby), so
+transparent foliage/fence texels neither receive nor cast full AO.
 | `sampler2` | previous frame (`UsePreviousFrame`) |
 | `sampler3` | depth: log-encoded view depth in `.r` (`log(dist/near)/log(256)`, 0 near, 1 at near*256; recover distance as `near * pow(256, .r)`), raw depth in `.g`, display depth `pow(.r, 1.8)` in `.b`, sub-code fraction in `.a` (`.r + .a/255` is the precise value) |
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera), alpha 1 on physical geometry. Sky/cubemap/background and clear areas have no normal: `vec4(0,0,0,0)` — test `texture2D(sampler4, uv).a < 0.5` and skip lighting/reflection there |
