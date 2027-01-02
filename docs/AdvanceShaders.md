@@ -228,7 +228,11 @@ AdvanceRemoveAO estimates baked AO/shading from vertex-color
 luminance and divides it out of the frame (hue preserved, gain
 clamped, strength/mode controls; baked directional shading and AO
 are the same signal and cannot be separated, texture-baked AO
-stays). Both exclude UI via sampler7 and leave sky untouched.
+stays). Gain fades back to 1 near white and a soft-knee rolloff
+compresses highlights instead of hard clipping, so bright textures
+(snow roofs, pale walls) are not burned while shadows/midtones keep
+the full lift; defaults Strength 0.85, Max Gain 1.8. Both exclude
+UI via sampler7 and leave sky untouched.
 
 SSR accuracy: AdvanceSSR marches in screen space (projected uv,
 perspective-correct 1/dist, fine steps near the surface, binary
