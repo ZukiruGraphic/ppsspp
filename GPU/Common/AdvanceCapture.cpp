@@ -33,6 +33,9 @@ static std::atomic<float> g_trackedNearRecording{0.0f};
 static std::atomic<float> g_trackedFarRecording{0.0f};
 static std::atomic<float> g_trackedNearPresented{0.0f};
 static std::atomic<float> g_trackedFarPresented{0.0f};
+static AdvanceLightState g_lightRecording;
+static AdvanceLightState g_lightPresented;
+static bool g_lightRecordingValid = false;
 // Recording accumulates GE draws until the display flip that shows
 // the frame they produced; presented is that snapshot. Clearing the
 // recording per host frame (vblank) split a 30fps game's frame into
@@ -55,6 +58,9 @@ static void ClearCaptureFrame(AdvanceCaptureFrame &frame) {
 	frame.verts.clear();
 	frame.vertsCompact.clear();
 	frame.draws.clear();
+	frame.uiVerts.clear();
+	frame.uiDraws.clear();
+	frame.uiRecordedDraws = 0;
 	frame.alphaTextures.clear();
 	frame.nearZ = 0.0f;
 	frame.farZ = 0.0f;
@@ -139,6 +145,37 @@ void AdvanceCaptureFlip() {
 	if (g_advanceDepthTracking.load() && g_trackedNearRecording.load() > 0.0f) {
 		g_trackedNearPresented = g_trackedNearRecording.load();
 		g_trackedFarPresented = g_trackedFarRecording.load();
+		std::lock_guard<std::mutex> guard(g_presentedMutex);
+		if (g_lightRecordingValid) {
+			// Log only when the presented state actually changes
+			// (scene/area change), not per frame.
+			bool changed = g_lightPresented.lightState[3] < 0.5f;
+			for (int i = 0; i < 4 && !changed; i++) {
+				changed = g_lightRecording.lightColor[i][3] != g_lightPresented.lightColor[i][3] ||
+					std::fabs(g_lightRecording.lightDir[i][0] - g_lightPresented.lightDir[i][0]) > 0.01f ||
+					std::fabs(g_lightRecording.lightDir[i][1] - g_lightPresented.lightDir[i][1]) > 0.01f ||
+					std::fabs(g_lightRecording.lightDir[i][2] - g_lightPresented.lightDir[i][2]) > 0.01f;
+			}
+			g_lightPresented = g_lightRecording;
+		g_lightRecordingValid = false;
+			if (changed) {
+				const AdvanceLightState &s = g_lightPresented;
+				NOTICE_LOG(Log::FrameBuf, "Advance lights: lighting=%.0f matupdate=%.0f vcolor=%.0f ambient=(%.2f,%.2f,%.2f) matdiff=(%.2f,%.2f,%.2f) cam=(%.1f,%.1f,%.1f)",
+					s.cameraPos[3], s.lightState[0], s.lightState[2],
+					s.ambientColor[0], s.ambientColor[1], s.ambientColor[2],
+					s.materialDiffuse[0], s.materialDiffuse[1], s.materialDiffuse[2],
+					s.cameraPos[0], s.cameraPos[1], s.cameraPos[2]);
+				for (int i = 0; i < 4; i++) {
+					NOTICE_LOG(Log::FrameBuf, "Advance light%d: enabled=%.0f type=%.0f comp=%.0f pos=(%.2f,%.2f,%.2f) dir=(%.3f,%.3f,%.3f) diffuse=(%.2f,%.2f,%.2f) ambient=(%.2f,%.2f,%.2f) specular=(%.2f,%.2f,%.2f)",
+						i, s.lightColor[i][3], s.lightPos[i][3], s.lightDir[i][3],
+						s.lightPos[i][0], s.lightPos[i][1], s.lightPos[i][2],
+						s.lightDir[i][0], s.lightDir[i][1], s.lightDir[i][2],
+						s.lightColor[i][0], s.lightColor[i][1], s.lightColor[i][2],
+						s.lightAmbient[i][0], s.lightAmbient[i][1], s.lightAmbient[i][2],
+						s.lightSpecular[i][0], s.lightSpecular[i][1], s.lightSpecular[i][2]);
+				}
+			}
+		}
 	}
 	g_trackedNearRecording = 0.0f;
 	g_trackedFarRecording = 0.0f;
@@ -327,15 +364,116 @@ void AdvanceSetDepthTracking(bool enabled) {
 		g_trackedFarRecording = 0.0f;
 		g_trackedNearPresented = 0.0f;
 		g_trackedFarPresented = 0.0f;
+		std::lock_guard<std::mutex> guard(g_presentedMutex);
+		g_lightRecording = AdvanceLightState();
+		g_lightPresented = AdvanceLightState();
+		g_lightRecordingValid = false;
 	}
+}
+
+static void Color24ToFloat4(float out[4], uint32_t rgb, float a) {
+	out[0] = (rgb & 0xFF) / 255.0f;
+	out[1] = ((rgb >> 8) & 0xFF) / 255.0f;
+	out[2] = ((rgb >> 16) & 0xFF) / 255.0f;
+	out[3] = a;
+}
+
+static void Normalize3(float v[3]) {
+	const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+	if (len > 0.0001f) {
+		v[0] /= len; v[1] /= len; v[2] /= len;
+	} else {
+		v[0] = 0.0f; v[1] = 0.0f; v[2] = 1.0f;
+	}
+}
+
+// Snapshot the GE light/material registers exactly as the color
+// pass consumes them (ShaderUniforms LightUpdateUniforms). Called
+// from AdvanceNoteDepthPrim on the first eligible 3D prim of the
+// frame; games set scene lights before the world draws, so this
+// is the sun/ambient setup for the whole frame in practice.
+static void SnapshotLightState(bool hasVertexColor) {
+	AdvanceLightState s;
+	for (int i = 0; i < 4; i++) {
+		const bool enabled = gstate.isLightingEnabled() && gstate.isLightChanEnabled(i);
+		const int type = (int)gstate.getLightType(i);
+		float pos[3] = { getFloat24(gstate.lpos[i * 3]), getFloat24(gstate.lpos[i * 3 + 1]), getFloat24(gstate.lpos[i * 3 + 2]) };
+		float dir[3] = { getFloat24(gstate.ldir[i * 3]), getFloat24(gstate.ldir[i * 3 + 1]), getFloat24(gstate.ldir[i * 3 + 2]) };
+		if (type == GE_LIGHTTYPE_DIRECTIONAL) {
+			Normalize3(pos);  // directional lpos is the to-light direction
+			dir[0] = pos[0]; dir[1] = pos[1]; dir[2] = pos[2];
+		} else if (type == GE_LIGHTTYPE_SPOT) {
+			Normalize3(dir);
+		} else {
+			dir[0] = pos[0]; dir[1] = pos[1]; dir[2] = pos[2];
+			Normalize3(dir);
+		}
+		s.lightPos[i][0] = pos[0]; s.lightPos[i][1] = pos[1]; s.lightPos[i][2] = pos[2];
+		s.lightPos[i][3] = (float)type;
+		s.lightDir[i][0] = dir[0]; s.lightDir[i][1] = dir[1]; s.lightDir[i][2] = dir[2];
+		s.lightDir[i][3] = (float)gstate.getLightComputation(i);
+		Color24ToFloat4(s.lightColor[i], gstate.getDiffuseColor(i), enabled ? 1.0f : 0.0f);
+		Color24ToFloat4(s.lightAmbient[i], gstate.getLightAmbientColor(i), enabled ? 1.0f : 0.0f);
+		Color24ToFloat4(s.lightSpecular[i], gstate.getSpecularColor(i), enabled ? 1.0f : 0.0f);
+	}
+	Color24ToFloat4(s.ambientColor, gstate.ambientcolor & 0xFFFFFF, gstate.getAmbientA() / 255.0f);
+	Color24ToFloat4(s.materialAmbient, gstate.materialambient & 0xFFFFFF, gstate.getMaterialAmbientA() / 255.0f);
+	Color24ToFloat4(s.materialDiffuse, gstate.getMaterialDiffuse(), 1.0f);
+	Color24ToFloat4(s.materialSpecular, gstate.getMaterialSpecular(), gstate.getMaterialSpecularCoef());
+	Color24ToFloat4(s.materialEmissive, gstate.getMaterialEmissive(), 1.0f);
+	// Camera world position: -R^T * t of the render view matrix
+	// (column-major 4x3, columns are basis vectors).
+	float viewTemp[12];
+	const float *view = GetRenderViewMatrix(viewTemp);
+	for (int r = 0; r < 3; r++) {
+		s.cameraPos[r] = -(view[r] * view[9] + view[3 + r] * view[10] + view[6 + r] * view[11]);
+	}
+	s.cameraPos[3] = gstate.isLightingEnabled() ? 1.0f : 0.0f;
+	float projTemp[16];
+	const float *proj = GetRenderProjMatrix(projTemp);
+	s.projParams[0] = proj[0]; s.projParams[1] = proj[5];
+	s.projParams[2] = proj[8]; s.projParams[3] = proj[9];
+	s.lightState[0] = (float)gstate.getMaterialUpdate();
+	s.lightState[1] = gstate.isUsingSecondaryColor() ? 1.0f : 0.0f;
+	s.lightState[2] = hasVertexColor ? 1.0f : 0.0f;
+	s.lightState[3] = 1.0f;
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	g_lightRecording = s;
+	g_lightRecordingValid = true;
+}
+
+bool AdvanceGetLightState(AdvanceLightState *out) {
+	std::lock_guard<std::mutex> guard(g_presentedMutex);
+	if (g_lightPresented.lightState[3] > 0.5f) {
+		*out = g_lightPresented;
+		return true;
+	}
+	if (g_lightRecordingValid) {
+		*out = g_lightRecording;
+		return true;
+	}
+	return false;
 }
 
 bool AdvanceDepthTrackingEnabled() {
 	return g_advanceDepthTracking.load();
 }
 
-void AdvanceNoteDepthPrim() {
-	if (!g_advanceDepthTracking.load() || g_trackedNearRecording.load() > 0.0f) {
+void AdvanceNoteDepthPrim(uint32_t vertTypeID) {
+	if (!g_advanceDepthTracking.load()) {
+		return;
+	}
+	const bool needNearFar = g_trackedNearRecording.load() <= 0.0f;
+	// Prefer a lighting-enabled prim for the light snapshot: baked
+	// world draws run with lighting off but the registers still
+	// hold the scene sun; entities turn lighting on. Keep
+	// re-snapshotting until a lit prim is seen this frame.
+	bool needLights = true;
+	{
+		std::lock_guard<std::mutex> guard(g_presentedMutex);
+		needLights = !g_lightRecordingValid || g_lightRecording.cameraPos[3] < 0.5f;
+	}
+	if (!needNearFar && !needLights) {
 		return;
 	}
 	// Only a depth-writing, color-writing 3D prim carries the scene
@@ -352,8 +490,13 @@ void AdvanceNoteDepthPrim() {
 	const float *renderProj = GetRenderProjMatrix(projTemp);
 	float nearZ = 0.0f, farZ = 0.0f;
 	if (ProjNearFar(renderProj, &nearZ, &farZ)) {
-		g_trackedNearRecording = nearZ;
-		g_trackedFarRecording = farZ;
+		if (needNearFar) {
+			g_trackedNearRecording = nearZ;
+			g_trackedFarRecording = farZ;
+		}
+		if (needLights && (needNearFar || gstate.isLightingEnabled())) {
+			SnapshotLightState((vertTypeID & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE);
+		}
 	}
 }
 
@@ -594,12 +737,16 @@ static void AlphaCacheInsert(uint64_t key, AdvanceAlphaCacheEntry entry) {
 }
 
 // Returns alphaTexIndex for the current draw (-1 none, -2 discard all).
-static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
+static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV, bool forceAlphaMask = false) {
+	// forceAlphaMask (ui_mask): blended UI without an alpha test
+	// still has transparent texels that must not mask; decode the
+	// alpha plane with a greater-than-zero test.
+	const bool forced = forceAlphaMask && gstate.isAlphaBlendEnabled() && !gstate.isAlphaTestEnabled();
 	if (!hasUV || !gstate.isTextureMapEnabled() || !gstate.isTextureAlphaUsed() ||
-			!gstate.isAlphaTestEnabled()) {
+			(!gstate.isAlphaTestEnabled() && !forced)) {
 		return -1;
 	}
-	const GEComparison func = gstate.getAlphaTestFunction();
+	const GEComparison func = forced ? GE_COMP_GREATER : gstate.getAlphaTestFunction();
 	if (func == GE_COMP_ALWAYS) {
 		return -1;
 	}
@@ -639,7 +786,7 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	mix(texaddr);
 	mix((uint64_t)format | ((uint64_t)w << 8) | ((uint64_t)h << 24) | ((uint64_t)bufw << 40) | (swizzled ? (1ull << 63) : 0));
 	mix((uint64_t)gstate.clutformat | ((uint64_t)(uint32_t)func << 32) |
-		((uint64_t)gstate.getAlphaTestRef() << 40) | ((uint64_t)gstate.getAlphaTestMask() << 48));
+		((uint64_t)(forced ? 0 : gstate.getAlphaTestRef()) << 40) | ((uint64_t)(forced ? 0xFF : gstate.getAlphaTestMask()) << 48));
 	if (clutRaw) {
 		const u8 *clutBytes = (const u8 *)clutRaw;
 		for (int i = 0; i < 1024; i += 64) {
@@ -724,8 +871,8 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	alphaTex.width = w;
 	alphaTex.height = h;
 	alphaTex.passMask.resize((size_t)w * h);
-	const int ref = gstate.getAlphaTestRef();
-	const int mask = gstate.getAlphaTestMask();
+	const int ref = forced ? 0 : gstate.getAlphaTestRef();
+	const int mask = forced ? 0xFF : gstate.getAlphaTestMask();
 	bool anyDiscard = false;
 	bool anyPass = false;
 	for (int y = 0; y < h; y++) {
@@ -757,6 +904,110 @@ static int ResolveAlphaTexture(AdvanceCaptureFrame &frame, bool hasUV) {
 	return (int)frame.alphaTextures.size() - 1;
 }
 
+// Record a through-mode UI/HUD prim for ui_mask. Positions are
+// PSP screen pixels; rectangles expand to two triangles. Sky and
+// 3D background never reach here (not through-mode), so they
+// stay 0 in the mask.
+static void AdvanceCaptureRecordUIPrim(AdvanceCaptureFrame &frame, const void *verts, const void *inds,
+		GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID) {
+	if (frame.uiVerts.size() > 262144) {
+		return;
+	}
+	u16 lowerBound = 0, upperBound = 0;
+	GetIndexBounds(inds, vertexCount, vertTypeID, &lowerBound, &upperBound);
+	const int decodeCount = (int)upperBound - (int)lowerBound + 1;
+	const int stride = dec->GetDecVtxFmt().stride;
+	static thread_local std::vector<u8> decoded;
+	if (decoded.size() < (size_t)decodeCount * stride + 64) {
+		decoded.resize((size_t)decodeCount * stride + 64);
+	}
+	const UVScale uvScale = LoadUVScaleOffset(gstate);
+	dec->DecodeVerts(decoded.data(), (const u8 *)verts + (size_t)lowerBound * dec->VertexSize(), &uvScale, decodeCount);
+	VertexReader reader(decoded.data(), dec->GetDecVtxFmt(), (int)vertTypeID);
+	const int alphaTexIndex = ResolveAlphaTexture(frame, reader.hasUV(), true);
+	const int rtWidth = gstate_c.curRTWidth > 0 ? (int)gstate_c.curRTWidth : 480;
+	const int rtHeight = gstate_c.curRTHeight > 0 ? (int)gstate_c.curRTHeight : 272;
+	const int indexType = (vertTypeID & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT;
+	auto readVert = [&](int srcIndex, AdvanceCaptureVertexCompact &v) {
+		srcIndex = std::max((int)lowerBound, std::min((int)upperBound, srcIndex));
+		reader.Goto(srcIndex - lowerBound);
+		float pos[3];
+		reader.ReadPosThrough(pos);
+		v = {};
+		v.clip[0] = (pos[0] / (float)rtWidth) * 2.0f - 1.0f;
+		v.clip[1] = (pos[1] / (float)rtHeight) * 2.0f - 1.0f;
+		v.clip[2] = 0.0f;
+		v.clip[3] = 1.0f;
+		if (reader.hasUV()) {
+			reader.ReadUV(v.uv);
+			// Through-mode uv is in texels, not normalized.
+			const int texW = gstate.getTextureWidth(0);
+			const int texH = gstate.getTextureHeight(0);
+			if (texW > 0) v.uv[0] /= (float)texW;
+			if (texH > 0) v.uv[1] /= (float)texH;
+		}
+		// Mask weight in normal.x: vertex/material alpha, so a
+		// fullscreen transparent overlay quad does not mask the
+		// whole frame.
+		float alpha = gstate.getMaterialAmbientA() / 255.0f;
+		if ((vertTypeID & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE) {
+			float color[4];
+			reader.ReadColor0(color);
+			alpha *= color[3];
+		}
+		v.normal[0] = alpha;
+	};
+	AdvanceCaptureDraw draw;
+	draw.start = (uint32_t)frame.uiVerts.size();
+	draw.framebufAddr = gstate.getFrameBufRawAddress();
+	draw.rtWidth = rtWidth;
+	draw.rtHeight = rtHeight;
+	draw.alphaTexIndex = alphaTexIndex;
+	draw.alphaClampS = gstate.isTexCoordClampedS();
+	draw.alphaClampT = gstate.isTexCoordClampedT();
+	auto idx = [&](int i) { return (int)ReadIndex(inds, indexType, i); };
+	if (prim == GE_PRIM_RECTANGLES) {
+		for (int i = 0; i + 1 < vertexCount; i += 2) {
+			AdvanceCaptureVertexCompact a, b;
+			readVert(idx(i), a);
+			readVert(idx(i + 1), b);
+			AdvanceCaptureVertexCompact c = b, d = a;
+			c.clip[0] = a.clip[0]; c.uv[0] = a.uv[0];
+			d.clip[0] = b.clip[0]; d.uv[0] = b.uv[0];
+			frame.uiVerts.push_back(a);
+			frame.uiVerts.push_back(d);
+			frame.uiVerts.push_back(c);
+			frame.uiVerts.push_back(d);
+			frame.uiVerts.push_back(b);
+			frame.uiVerts.push_back(c);
+		}
+	} else if (prim == GE_PRIM_TRIANGLES) {
+		for (int i = 0; i + 2 < vertexCount; i += 3) {
+			for (int j = 0; j < 3; j++) {
+				AdvanceCaptureVertexCompact v;
+				readVert(idx(i + j), v);
+				frame.uiVerts.push_back(v);
+			}
+		}
+	} else if (prim == GE_PRIM_TRIANGLE_STRIP || prim == GE_PRIM_TRIANGLE_FAN) {
+		for (int i = 2; i < vertexCount; i++) {
+			const int a = prim == GE_PRIM_TRIANGLE_FAN ? 0 : i - 2;
+			for (int j : {a, i - 1, i}) {
+				AdvanceCaptureVertexCompact v;
+				readVert(idx(j), v);
+				frame.uiVerts.push_back(v);
+			}
+		}
+	} else {
+		return;
+	}
+	draw.count = (uint32_t)frame.uiVerts.size() - draw.start;
+	if (draw.count > 0) {
+		frame.uiDraws.push_back(draw);
+		frame.uiRecordedDraws++;
+	}
+}
+
 static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GEPrimitiveType prim,
 	int vertexCount, const VertexDecoder *dec, uint32_t vertTypeID, bool clockwise) {
 	if (!dec || vertexCount <= 0) {
@@ -777,6 +1028,11 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 	// be below 1 (material/vertex/texture alpha); fully opaque blended
 	// draws (common for foliage with alpha test) are kept.
 	const bool isTrianglePrim = prim == GE_PRIM_TRIANGLES || prim == GE_PRIM_TRIANGLE_STRIP || prim == GE_PRIM_TRIANGLE_FAN;
+	if ((needs & ADVANCE_NEED_UIMASK) && gstate.isModeThrough() && !gstate.isModeClear() &&
+			(isTrianglePrim || prim == GE_PRIM_RECTANGLES)) {
+		AdvanceCaptureRecordUIPrim(frame, verts, inds, prim, vertexCount, dec, vertTypeID);
+		return;
+	}
 	if (!isTrianglePrim || gstate.isModeThrough() || gstate.isModeClear()) {
 		frame.skippedDraws++;
 		frame.skippedThroughOrClear++;

@@ -63,10 +63,56 @@ post shader settings.
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera) |
 | `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
 | `sampler6` | vertex color rgba |
+| `sampler7` | ui_mask: alpha-weighted 1 where UI/HUD/text/icons (through-mode draws) cover the pixel, 0 for 3D world and sky/cubemap/background. Transparent UI texels are cut by the alpha mask; fullscreen overlays below 0.1 alpha are ignored |
 
 Uniforms: `u_texelDelta`, `u_pixelDelta`, `u_time`, `u_timeDelta`,
 `u_setting` (settings 1-4), `u_setting2` (settings 5-8), `u_depthParams`,
-`u_video`, `u_vr`. Declare the ones you use, e.g. `uniform vec4 u_setting2;`.
+`u_video`, `u_vr`, plus the GE light/material set below. Declare the
+ones you use, e.g. `uniform vec4 u_setting2;`.
+
+GE lights/material (snapshotted per frame from the first eligible 3D
+prim, preferring a lighting-enabled one; all view space, matching
+sampler4 normals — the GE lights in view space, so no view matrix is
+needed and the camera is the origin):
+
+- `u_lightPos[4]` — xyz view-space position (point/spot) or normalized
+  to-light direction (directional, the usual sun), w = GE light type
+  (0 directional, 1 point, 2 spot, 3 unknown).
+- `u_lightDir[4]` — xyz normalized to-light direction (spot: GE spot
+  direction), w = computation (0 diffuse, 1 diffuse+specular,
+  2 powered diffuse).
+- `u_lightColor[4]` / `u_lightAmbient[4]` / `u_lightSpecular[4]` —
+  rgb color, a = enabled (lighting on and channel on). Registers keep
+  their values while lighting is off for baked draws, so a shader may
+  deliberately use a disabled light's direction/color as the sun.
+- `u_ambientColor`, `u_materialAmbient` (a = material alpha),
+  `u_materialDiffuse`, `u_materialSpecular` (a = specular coefficient),
+  `u_materialEmissive` — of the snapshotted prim; per-pixel material
+  is sampler5.
+- `u_cameraPos` — xyz camera world position, w = lighting enabled.
+- `u_lightState` — x materialupdate bits (1/2/4 = ambient/diffuse/
+  specular taken from vertex color), y secondary color, z snapshot
+  prim had vertex color, w valid.
+- `u_projParams` — exact projection coefficients
+  `(proj[0], proj[5], proj[8], proj[9])`. View position from depth:
+  `dist = u_depthParams.x * pow(256, d.r + d.a/255)`,
+  `ndc = uv*2-1`,
+  `viewPos = vec3(dist*(ndc.x+u_projParams.z)/u_projParams.x,
+  dist*(ndc.y+u_projParams.w)/u_projParams.y, -dist)`.
+  This is exact, not a nominal-FOV reconstruction, and is what
+  AdvanceSSR raymarches with.
+
+Vertex color from the vertex shader file: the pack `vertex.vsh`
+declares `varying vec4 v_vcolor;`, initialized white. Edit it (or
+ship your own vertex file, see AdvanceVColorTint.vsh) to tint the
+vertex color per screen vertex; fragment shaders multiply sampler6
+by `v_vcolor`. This is the post vertex stage — it does not rewrite
+the GE's own vertex colors in the color pass.
+
+Keeping effects off the UI: sample sampler7 and mix back to the
+original color, `mix(effect, original, ui)`. AdvanceSSR and
+AdvanceSunRelight do this by default; AdvanceUIMaskView shows the
+mask (white/magenta = UI, black/dim = 3D + sky).
 
 `u_depthParams` is `(near, far, autoNear, autoFar)`. Near/far are the
 game's actual projection near/far (tracked once per frame from the

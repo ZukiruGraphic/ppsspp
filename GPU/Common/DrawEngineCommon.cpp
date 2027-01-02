@@ -1576,10 +1576,11 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 	// G-buffer replay. Inert unless an advance shader is in the chain
 	// and the experimental capture mode is on. The default
 	// presentation-depth mode only snapshots near/far once per frame.
+	if (AdvanceDepthTrackingEnabled()) {
+		AdvanceNoteDepthPrim(vertTypeID);
+	}
 	if (AdvanceCaptureEnabled()) {
 		AdvanceCaptureRecordPrim(verts, inds, prim, vertexCount, dec_, vertTypeID, clockwise);
-	} else if (AdvanceDepthTrackingEnabled()) {
-		AdvanceNoteDepthPrim();
 	}
 
 	DeferredInds &di = drawInds_[numDrawInds_++];

@@ -344,6 +344,28 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
 		uniforms->depthParams[2] = 0.0f;    // auto range: full
 		uniforms->depthParams[3] = 1.0f;
 	}
+
+	// Advance shaders: GE sun/lights + material, snapshotted per
+	// frame (AdvanceCapture). Zeroed (all lights disabled) until
+	// the first 3D prim is seen.
+	AdvanceLightState lights;
+	if (AdvanceGetLightState(&lights)) {
+		memcpy(uniforms->lightPos, lights.lightPos, sizeof(uniforms->lightPos));
+		memcpy(uniforms->lightDir, lights.lightDir, sizeof(uniforms->lightDir));
+		memcpy(uniforms->lightColor, lights.lightColor, sizeof(uniforms->lightColor));
+		memcpy(uniforms->lightAmbient, lights.lightAmbient, sizeof(uniforms->lightAmbient));
+		memcpy(uniforms->lightSpecular, lights.lightSpecular, sizeof(uniforms->lightSpecular));
+		memcpy(uniforms->ambientColor, lights.ambientColor, sizeof(uniforms->ambientColor));
+		memcpy(uniforms->materialAmbient, lights.materialAmbient, sizeof(uniforms->materialAmbient));
+		memcpy(uniforms->materialDiffuse, lights.materialDiffuse, sizeof(uniforms->materialDiffuse));
+		memcpy(uniforms->materialSpecular, lights.materialSpecular, sizeof(uniforms->materialSpecular));
+		memcpy(uniforms->materialEmissive, lights.materialEmissive, sizeof(uniforms->materialEmissive));
+		memcpy(uniforms->cameraPos, lights.cameraPos, sizeof(uniforms->cameraPos));
+		memcpy(uniforms->lightState, lights.lightState, sizeof(uniforms->lightState));
+		memcpy(uniforms->projParams, lights.projParams, sizeof(uniforms->projParams));
+	} else {
+		memset(uniforms->lightPos, 0, sizeof(PostShaderUniforms) - offsetof(PostShaderUniforms, lightPos));
+	}
 }
 
 static std::string ReadShaderSrc(const Path &filename) {
@@ -462,6 +484,7 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 		if (usesSampler("sampler4")) needs |= ADVANCE_NEED_NORMAL;
 		if (usesSampler("sampler5")) needs |= ADVANCE_NEED_MATERIAL;
 		if (usesSampler("sampler6")) needs |= ADVANCE_NEED_VCOLOR;
+		if (usesSampler("sampler7")) needs |= ADVANCE_NEED_UIMASK;
 		if (info.requiresDepth) needs |= ADVANCE_NEED_DEPTH;
 		if (info.requiresNormal) needs |= ADVANCE_NEED_NORMAL;
 		if (needs == 0) {
@@ -479,7 +502,7 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 	// The experimental checkbox additionally forces depth through
 	// capture. A depth-only chain captures nothing at all.
 	advanceCaptureNeeds_ = advanceCaptureMode_ ? advanceNeeds_
-		: (advanceNeeds_ & (ADVANCE_NEED_NORMAL | ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR));
+		: (advanceNeeds_ & (ADVANCE_NEED_NORMAL | ADVANCE_NEED_MATERIAL | ADVANCE_NEED_VCOLOR | ADVANCE_NEED_UIMASK));
 	if (advanceBuffersNeeded_) {
 		if (!CompileAdvancePipelines()) {
 			// Keep the chain running; sampler3/4 fall back to the source color.
@@ -589,6 +612,34 @@ bool PresentationCommon::CompilePostShader(const ShaderInfo *shaderInfo, Draw::P
 		{ "u_depthParams", 7, 7, UniformType::FLOAT4, offsetof(PostShaderUniforms, depthParams) },
 		{ "u_video", 8, 8, UniformType::FLOAT1, offsetof(PostShaderUniforms, video) },
 		{ "u_vr", 9, 9, UniformType::FLOAT1, offsetof(PostShaderUniforms, vr) },
+		{ "u_lightPos[0]", 10, 10, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightPos) },
+		{ "u_lightPos[1]", 11, 11, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightPos) + 16 },
+		{ "u_lightPos[2]", 12, 12, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightPos) + 32 },
+		{ "u_lightPos[3]", 13, 13, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightPos) + 48 },
+		{ "u_lightDir[0]", 14, 14, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightDir) },
+		{ "u_lightDir[1]", 15, 15, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightDir) + 16 },
+		{ "u_lightDir[2]", 16, 16, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightDir) + 32 },
+		{ "u_lightDir[3]", 17, 17, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightDir) + 48 },
+		{ "u_lightColor[0]", 18, 18, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightColor) },
+		{ "u_lightColor[1]", 19, 19, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightColor) + 16 },
+		{ "u_lightColor[2]", 20, 20, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightColor) + 32 },
+		{ "u_lightColor[3]", 21, 21, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightColor) + 48 },
+		{ "u_lightAmbient[0]", 22, 22, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightAmbient) },
+		{ "u_lightAmbient[1]", 23, 23, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightAmbient) + 16 },
+		{ "u_lightAmbient[2]", 24, 24, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightAmbient) + 32 },
+		{ "u_lightAmbient[3]", 25, 25, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightAmbient) + 48 },
+		{ "u_lightSpecular[0]", 26, 26, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightSpecular) },
+		{ "u_lightSpecular[1]", 27, 27, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightSpecular) + 16 },
+		{ "u_lightSpecular[2]", 28, 28, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightSpecular) + 32 },
+		{ "u_lightSpecular[3]", 29, 29, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightSpecular) + 48 },
+		{ "u_ambientColor", 30, 30, UniformType::FLOAT4, offsetof(PostShaderUniforms, ambientColor) },
+		{ "u_materialAmbient", 31, 31, UniformType::FLOAT4, offsetof(PostShaderUniforms, materialAmbient) },
+		{ "u_materialDiffuse", 32, 32, UniformType::FLOAT4, offsetof(PostShaderUniforms, materialDiffuse) },
+		{ "u_materialSpecular", 33, 33, UniformType::FLOAT4, offsetof(PostShaderUniforms, materialSpecular) },
+		{ "u_materialEmissive", 34, 34, UniformType::FLOAT4, offsetof(PostShaderUniforms, materialEmissive) },
+		{ "u_cameraPos", 35, 35, UniformType::FLOAT4, offsetof(PostShaderUniforms, cameraPos) },
+		{ "u_lightState", 36, 36, UniformType::FLOAT4, offsetof(PostShaderUniforms, lightState) },
+		{ "u_projParams", 37, 37, UniformType::FLOAT4, offsetof(PostShaderUniforms, projParams) },
 	} };
 
 	Draw::Pipeline *pipeline = CreatePipeline({ vs, fs }, true, &postShaderDesc);
@@ -841,6 +892,7 @@ void PresentationCommon::DestroyPostShader() {
 	DoRelease(advanceNormalFramebuffer_);
 	DoRelease(advanceMaterialFramebuffer_);
 	DoRelease(advanceVertexColorFramebuffer_);
+	DoRelease(advanceUIMaskFramebuffer_);
 	DoRelease(advanceDepthPipeline_);
 	DoRelease(advanceNormalPipeline_);
 	DoRelease(advanceGBufferPipeline_);
@@ -1234,8 +1286,15 @@ void main() {
 		gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
 	} else if (u_setting.x < 2.5) {
 		gl_FragColor = v_texcoord1;
-	} else {
+	} else if (u_setting.x < 3.5) {
 		gl_FragColor = v_texcoord2;
+	} else {
+		// ui_mask: alpha-weighted white where UI/HUD covers the
+		// pixel (v_texcoord0.x carries vertex/material alpha).
+		if (v_texcoord0.x < 0.1) {
+			discard;
+		}
+		gl_FragColor = vec4(v_texcoord0.x);
 	}
 }
 )";
@@ -1306,8 +1365,12 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 	advanceGBufferValid_ = false;
 	advancePassCount_ = 0;
 	const bool compact = capture.compact();
-	if (capture.empty() || !CompileAdvanceGBufferPipeline(compact)) {
+	const bool wantUIMask = (advanceCaptureNeeds_ & ADVANCE_NEED_UIMASK) != 0 && advanceUIMaskFramebuffer_;
+	if ((capture.empty() && !(wantUIMask && !capture.uiVerts.empty())) || !CompileAdvanceGBufferPipeline(compact)) {
 		return false;
+	}
+	if (wantUIMask) {
+		CompileAdvanceGBufferPipeline(true);  // UI verts are compact
 	}
 	uint32_t dominantAddr = 0;
 	int dominantRtW = 0, dominantRtH = 0;
@@ -1546,7 +1609,7 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 	} else {
 		buildReplay(capture.verts, advanceReplayVerts_);
 	}
-	if (uploadCount == 0 || capture.insideVerts == 0) {
+	if ((uploadCount == 0 || capture.insideVerts == 0) && !(wantUIMask && !capture.uiVerts.empty())) {
 		// Recorded geometry that never lands inside the clip volume
 		// would replay as an all-clear buffer, which is worse than the
 		// phase 2a display-depth fallback. Let the caller fall back.
@@ -1568,7 +1631,9 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 			return false;
 		}
 	}
-	draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)uploadData, 0, bufferSize, Draw::UPDATE_DISCARD);
+	if (bufferSize > 0) {
+		draw_->UpdateBuffer(advanceCaptureBuffer_, (const uint8_t *)uploadData, 0, bufferSize, Draw::UPDATE_DISCARD);
+	}
 
 	ShaderInfo dummy{};
 	PostShaderUniforms uniforms;
@@ -1629,6 +1694,67 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 		draw_->SetScissorRect(0, 0, w, h);
 		draw_->Draw((int)uploadCount, 0);
 	}
+	if (wantUIMask) {
+		// ui_mask pass: replay through-mode UI draws as white on
+		// black. No depth test ordering vs 3D: UI is drawn last
+		// by the game, so coverage is simply where UI texels land
+		// (alpha-atlas discard cuts transparent texels). Sky and
+		// 3D geometry never enter uiVerts, so they stay 0.
+		advancePassCount_++;
+		std::vector<AdvanceCaptureVertexCompact> uiReplay = capture.uiVerts;
+		if (needAtlas && atlasOk) {
+			for (const AdvanceCaptureDraw &draw : capture.uiDraws) {
+				const size_t start = std::min<size_t>(draw.start, uiReplay.size());
+				const size_t count = std::min<size_t>(draw.count, uiReplay.size() - start);
+				for (size_t t = start; t + 2 < start + count; t += 3) {
+					auto *tri = &uiReplay[t];
+					if (draw.alphaTexIndex == -1 || (draw.alphaTexIndex >= 0 && !atlasRects[draw.alphaTexIndex].placed)) {
+						for (int i = 0; i < 3; i++) { tri[i].uv[0] = opaqueU; tri[i].uv[1] = opaqueV; }
+						continue;
+					}
+					if (draw.alphaTexIndex == -2) {
+						for (int i = 0; i < 3; i++) { tri[i].uv[0] = clearU; tri[i].uv[1] = opaqueV; }
+						continue;
+					}
+					const auto &tex = capture.alphaTextures[draw.alphaTexIndex];
+					const AtlasRect &rect = atlasRects[draw.alphaTexIndex];
+					for (int i = 0; i < 3; i++) {
+						float u = tri[i].uv[0], v = tri[i].uv[1];
+						if (!draw.alphaClampS) u -= std::floor(u);
+						if (!draw.alphaClampT) v -= std::floor(v);
+						u = std::max(0.0f, std::min(1.0f, u));
+						v = std::max(0.0f, std::min(1.0f, v));
+						tri[i].uv[0] = (rect.x + 0.5f + u * (tex->width - 1)) / atlasW;
+						tri[i].uv[1] = (rect.y + 0.5f + v * (tex->height - 1)) / atlasH;
+					}
+				}
+			}
+		}
+		const size_t uiBufferSize = std::max<size_t>(uiReplay.size() * sizeof(AdvanceCaptureVertexCompact), 64);
+		if (!advanceUIBuffer_ || advanceUIBufferSize_ < uiBufferSize || advanceUIBufferSize_ > uiBufferSize * 2) {
+			DoRelease(advanceUIBuffer_);
+			advanceUIBufferSize_ = uiBufferSize;
+			advanceUIBuffer_ = draw_->CreateBuffer(uiBufferSize, Draw::BufferUsageFlag::DYNAMIC | Draw::BufferUsageFlag::VERTEXDATA);
+		}
+		uniforms.setting[0] = 4.0f;
+		draw_->BindFramebufferAsRenderTarget(advanceUIMaskFramebuffer_,
+			{ Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, 0xFF000000, 1.0f, 0, "AdvanceGUIMask" }, "AdvanceGUIMask");
+		draw_->SetViewport(Draw::Viewport{0, 0, (float)w, (float)h, 0.0f, 1.0f});
+		draw_->SetScissorRect(0, 0, w, h);
+		draw_->BindPipeline(advanceGBufferPipelineCompact_);
+		draw_->Clear(Draw::Aspect::COLOR_BIT | Draw::Aspect::DEPTH_BIT, 0xFF000000, 1.0f, 0);
+		if (advanceUIBuffer_ && !uiReplay.empty()) {
+			draw_->UpdateBuffer(advanceUIBuffer_, (const uint8_t *)uiReplay.data(), 0, uiReplay.size() * sizeof(AdvanceCaptureVertexCompact), Draw::UPDATE_DISCARD);
+			draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+			if (advanceAlphaAtlas_) {
+				draw_->BindTexture(0, advanceAlphaAtlas_);
+				draw_->BindSamplerStates(0, 1, &samplerNearest_);
+			}
+			draw_->BindVertexBuffer(advanceUIBuffer_, 0);
+			draw_->SetScissorRect(0, 0, w, h);
+			draw_->Draw((int)uiReplay.size(), 0);
+		}
+	}
 	draw_->SetScissorRect(0, 0, w, h);
 	advanceGBufferValid_ = true;
 	advanceBuffersValid_ = true;
@@ -1682,12 +1808,12 @@ void PresentationCommon::PrepareAdvanceBuffers(int vertsOffset) {
 }
 
 void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h) {
-	// The advance FBOs were bound as sampler3..6 by the previous
+	// The advance FBOs were bound as sampler3..7 by the previous
 	// present's post pass. Rendering into a framebuffer whose color
 	// texture is still bound as a sampler is a feedback loop
 	// (undefined in GL/Vulkan), so unbind before any advance pass
 	// renders into them; the post pass rebinds them afterwards.
-	for (int slot = 3; slot <= 6; slot++) {
+	for (int slot = 3; slot <= 7; slot++) {
 		draw_->BindTexture(slot, nullptr);
 	}
 	const bool needDepth = (advanceNeeds_ & ADVANCE_NEED_DEPTH) != 0;
@@ -1709,6 +1835,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 		DoRelease(advanceNormalFramebuffer_);
 		DoRelease(advanceMaterialFramebuffer_);
 		DoRelease(advanceVertexColorFramebuffer_);
+	DoRelease(advanceUIMaskFramebuffer_);
 		if (needDepth || (needNormal && advanceCaptureNeeds_ == 0)) {
 			advanceDepthFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, captureDepth, "advance_depth" });
 		}
@@ -1721,6 +1848,9 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 		if (advanceNeeds_ & ADVANCE_NEED_VCOLOR) {
 			advanceVertexColorFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_vcolor" });
 		}
+		if (advanceNeeds_ & ADVANCE_NEED_UIMASK) {
+			advanceUIMaskFramebuffer_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, true, "advance_uimask" });
+		}
 		advanceBufferWidth_ = w;
 		advanceBufferHeight_ = h;
 		advanceAllocatedNeeds_ = advanceNeeds_;
@@ -1728,7 +1858,8 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 		if ((needDepth && !advanceDepthFramebuffer_) ||
 				(needNormal && !advanceNormalFramebuffer_) ||
 				((advanceNeeds_ & ADVANCE_NEED_MATERIAL) && !advanceMaterialFramebuffer_) ||
-				((advanceNeeds_ & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_)) {
+				((advanceNeeds_ & ADVANCE_NEED_VCOLOR) && !advanceVertexColorFramebuffer_) ||
+				((advanceNeeds_ & ADVANCE_NEED_UIMASK) && !advanceUIMaskFramebuffer_)) {
 			ERROR_LOG(Log::FrameBuf, "Failed to allocate Advance buffers %dx%d", w, h);
 			advanceAllocatedNeeds_ = 0;
 			return;
@@ -1749,7 +1880,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 		advanceReplayMs_ = (time_now_d() - replayStart) * 1000.0;
 		if ((advanceLogCounter_++ % 120) == 0) {
 			const double captureMs = capture.captureTicks * fast_ticks_to_nanos() / 1000000.0;
-			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=%s gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x needs=%u captureNeeds=%u passes=%d buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d colormask=%d behind=%d",
+			INFO_LOG(Log::FrameBuf, "Advance buffers: mode=%s gbuffer=%d recorded=%d skipped=%d (through/clear=%d nodepth=%d blended=%d) verts=%zu inside=%d camhack=%d nonormal=%d facenrm=%d alphadraws=%d alphatex=%zu alphaskip=%d dominant=%08x needs=%u captureNeeds=%u passes=%d buf=%dx%d capture_ms=%.2f replay_ms=%.2f alphacache=%d/%d atlasrebuilds=%d overflow=%d frameid=%llu culled=%d extended=%d colormask=%d behind=%d uidraws=%d uiverts=%zu",
 				captureDepth ? "capture-depth" : "hybrid", gbufferOk ? 1 : 0,
 				capture.recordedDraws, capture.skippedDraws,
 				capture.skippedThroughOrClear, capture.skippedNoDepth, capture.skippedBlended,
@@ -1761,7 +1892,7 @@ void PresentationCommon::PrepareAdvanceBuffersImpl(int vertsOffset, int w, int h
 				captureMs, advanceReplayMs_,
 				capture.alphaCacheHits, capture.alphaCacheMisses, advanceAtlasRebuilds_,
 				capture.overflowed ? 1 : 0, (unsigned long long)capture.frameId,
-				capture.culledTris, capture.extendedPrims, capture.skippedColorMask, capture.behindTris);
+				capture.culledTris, capture.extendedPrims, capture.skippedColorMask, capture.behindTris, capture.uiRecordedDraws, capture.uiVerts.size());
 		}
 		if (captureDepth && gbufferOk) {
 			return;  // Experimental mode: capture filled everything.
@@ -1875,7 +2006,33 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	draw_->BindSamplerStates(3, 1, &samplerNearest_);
 	draw_->BindSamplerStates(4, 1, &samplerNearest_);
 	draw_->BindSamplerStates(5, 1, &samplerNearest_);
+	if (advanceGBufferValid_ && (advanceNeeds_ & ADVANCE_NEED_UIMASK) && advanceUIMaskFramebuffer_) {
+		draw_->BindFramebufferAsTexture(advanceUIMaskFramebuffer_, 7, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		// No UI captured: mask must read 0 everywhere, not the
+		// source color placeholder the other buffers use.
+		if (!advanceBlackTexture_) {
+			static const uint8_t black[4] = {0, 0, 0, 255};
+			Draw::TextureDesc desc{};
+			desc.type = Draw::TextureType::LINEAR2D;
+			desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+			desc.width = 1;
+			desc.height = 1;
+			desc.depth = 1;
+			desc.mipLevels = 1;
+			desc.generateMips = false;
+			desc.tag = "advance_black";
+			desc.initData.push_back(black);
+			advanceBlackTexture_ = draw_->CreateTexture(desc);
+		}
+		if (advanceBlackTexture_) {
+			draw_->BindTexture(7, advanceBlackTexture_);
+		} else {
+			BindSource(7, false);
+		}
+	}
 	draw_->BindSamplerStates(6, 1, &samplerNearest_);
+	draw_->BindSamplerStates(7, 1, &samplerNearest_);
 }
 
 void PresentationCommon::UpdateUniforms(bool hasVideo) {

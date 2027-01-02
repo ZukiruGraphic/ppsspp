@@ -297,7 +297,7 @@ enum class ReadbackMode {
 };
 
 // 0-2: post shader chain/previous frame. 3-6: Advance shaders depth/normal/material/vertex color.
-constexpr uint32_t MAX_TEXTURE_SLOTS = 7;
+constexpr uint32_t MAX_TEXTURE_SLOTS = 8;  // sampler0..7 (Advance ui_mask)
 
 struct FramebufferDesc {
 	int width;

@@ -44,6 +44,24 @@ struct PostShaderUniforms {
 	float vr;
 	// Used on Direct3D9.
 	float gl_HalfPixel[4];
+	// Advance shaders: GE light/material state (see AdvanceLightState
+	// in AdvanceCapture.h for semantics). Appended after the stock
+	// fields so their offsets never move; pad to a 16-byte boundary
+	// for the std140 UBO layout in ShaderTranslation.
+	float advancePad[3];
+	float lightPos[4][4];
+	float lightDir[4][4];
+	float lightColor[4][4];
+	float lightAmbient[4][4];
+	float lightSpecular[4][4];
+	float ambientColor[4];
+	float materialAmbient[4];
+	float materialDiffuse[4];
+	float materialSpecular[4];
+	float materialEmissive[4];
+	float cameraPos[4];
+	float lightState[4];
+	float projParams[4];
 };
 
 struct FRect {
@@ -257,6 +275,10 @@ protected:
 	Draw::Framebuffer *advanceNormalFramebuffer_ = nullptr;
 	Draw::Framebuffer *advanceMaterialFramebuffer_ = nullptr;
 	Draw::Framebuffer *advanceVertexColorFramebuffer_ = nullptr;
+	Draw::Framebuffer *advanceUIMaskFramebuffer_ = nullptr;
+	Draw::Buffer *advanceUIBuffer_ = nullptr;
+	size_t advanceUIBufferSize_ = 0;
+	Draw::Texture *advanceBlackTexture_ = nullptr;  // sampler7 placeholder (no UI)
 	Draw::Pipeline *advanceDepthPipeline_ = nullptr;
 	Draw::Pipeline *advanceNormalPipeline_ = nullptr;
 	Draw::Pipeline *advanceGBufferPipeline_ = nullptr;

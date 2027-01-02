@@ -79,6 +79,21 @@ cbuffer data : register(b0) {
 	float4 u_depthParams;
 	float u_video;
 	float u_vr;
+	float4 advancePad0;
+	float4 advancePad1;
+	float4 u_lightPos[4];
+	float4 u_lightDir[4];
+	float4 u_lightColor[4];
+	float4 u_lightAmbient[4];
+	float4 u_lightSpecular[4];
+	float4 u_ambientColor;
+	float4 u_materialAmbient;
+	float4 u_materialDiffuse;
+	float4 u_materialSpecular;
+	float4 u_materialEmissive;
+	float4 u_cameraPos;
+	float4 u_lightState;
+	float4 u_projParams;
 };
 )";
 
@@ -99,6 +114,21 @@ layout (std140, set = 0, binding = 0) uniform Data {
 	vec4 u_depthParams;
 	float u_video;
 	float u_vr;
+	vec4 advancePad0;
+	vec4 advancePad1;
+	vec4 u_lightPos[4];
+	vec4 u_lightDir[4];
+	vec4 u_lightColor[4];
+	vec4 u_lightAmbient[4];
+	vec4 u_lightSpecular[4];
+	vec4 u_ambientColor;
+	vec4 u_materialAmbient;
+	vec4 u_materialDiffuse;
+	vec4 u_materialSpecular;
+	vec4 u_materialEmissive;
+	vec4 u_cameraPos;
+	vec4 u_lightState;
+	vec4 u_projParams;
 };
 )";
 
@@ -150,6 +180,10 @@ bool ConvertToVulkanGLSL(std::string *dest, TranslatedShaderMetadata *destMetada
 		{ ShaderStage::Vertex, "attribute vec2 TexCoord0;", "layout(location = 3) in vec2 TexCoord0;" },
 		{ ShaderStage::Vertex, "attribute vec4 Normal;", "layout(location = 5) in vec4 Normal;" },
 		{ ShaderStage::Vertex, "varying vec2 v_position;", "layout(location = 0) out vec2 v_position;" },
+		// Advance shaders: vertex-color varying the file vertex
+		// shader can modify (see docs/AdvanceShaders.md).
+		{ ShaderStage::Vertex, "varying vec4 v_vcolor;", "layout(location = 1) out vec4 v_vcolor;" },
+		{ ShaderStage::Fragment, "varying vec4 v_vcolor;", "layout(location = 1) in vec4 v_vcolor;" },
 		{ ShaderStage::Fragment, "varying vec2 v_position;", "layout(location = 0) in vec2 v_position;" },
 		{ ShaderStage::Fragment, "texture2D(", "texture(" },
 		{ ShaderStage::Fragment, "gl_FragColor", "fragColor0" },

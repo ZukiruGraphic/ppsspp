@@ -1390,7 +1390,8 @@ bool OpenGLPipeline::LinkShaders(const PipelineDesc &desc) {
 		queries.push_back({ &locs_->samplerLocs_[4], "sampler4" });
 		queries.push_back({ &locs_->samplerLocs_[5], "sampler5" });
 		queries.push_back({ &locs_->samplerLocs_[6], "sampler6" });
-		samplersToCheck = 7;
+		queries.push_back({ &locs_->samplerLocs_[7], "sampler7" });
+		samplersToCheck = 8;
 	}
 
 	_assert_(queries.size() <= MAX_TEXTURE_SLOTS);

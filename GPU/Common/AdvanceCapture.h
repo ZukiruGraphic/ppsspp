@@ -50,7 +50,8 @@ enum AdvanceBufferNeeds : uint32_t {
 	ADVANCE_NEED_NORMAL = 1 << 1,    // sampler4
 	ADVANCE_NEED_MATERIAL = 1 << 2,  // sampler5
 	ADVANCE_NEED_VCOLOR = 1 << 3,    // sampler6
-	ADVANCE_NEED_ALL = 0xF,
+	ADVANCE_NEED_UIMASK = 1 << 4,    // sampler7
+	ADVANCE_NEED_ALL = 0x1F,
 };
 
 // Alpha-test mask for one texture, decoded on the CPU at capture time
@@ -88,6 +89,13 @@ struct AdvanceCaptureFrame {
 	std::vector<AdvanceCaptureVertex> verts;
 	std::vector<AdvanceCaptureVertexCompact> vertsCompact;
 	std::vector<AdvanceCaptureDraw> draws;
+	// UI/HUD draws (through-mode triangles/rectangles) recorded
+	// separately for the ui_mask buffer (sampler7): 1 where UI
+	// covers the pixel, 0 for 3D world and sky/background.
+	// Compact verts, clip xy already in NDC, uv for alpha mask.
+	std::vector<AdvanceCaptureVertexCompact> uiVerts;
+	std::vector<AdvanceCaptureDraw> uiDraws;
+	int uiRecordedDraws = 0;
 	// Shared with the cross-frame alpha mask cache; not re-decoded
 	// while the texture content sample is unchanged.
 	std::vector<std::shared_ptr<const AdvanceAlphaTexture>> alphaTextures;
@@ -147,9 +155,52 @@ uint32_t AdvanceCaptureNeeds();
 // GE frame snapshots the render projection's near/far, snapshotted
 // again at flip like the capture. One bool check per prim, one
 // matrix read per frame.
+// GE light/material state snapshotted once per GE frame from the
+// first depth-writing, color-writing 3D prim (the same prim that
+// snapshots near/far), presented at flip like the capture. All
+// positions/directions are view space, matching sampler4 normals:
+// the GE itself lights in view space (lpos is already view-space,
+// directional lpos is the normalized to-light direction).
+struct AdvanceLightState {
+	// xyz: view-space position (point/spot) or normalized
+	// to-light direction (directional). w: GE light type
+	// (0 directional, 1 point, 2 spot, 3 unknown).
+	float lightPos[4][4] = {};
+	// xyz: normalized to-light direction (directional/point) or
+	// GE spot direction (spot). w: GE light computation
+	// (0 diffuse only, 1 diffuse+specular, 2 powered diffuse).
+	float lightDir[4][4] = {};
+	float lightColor[4][4] = {};     // diffuse rgb, a = enabled 1/0
+	float lightAmbient[4][4] = {};   // ambient rgb, a = enabled 1/0
+	float lightSpecular[4][4] = {};  // specular rgb, a = enabled 1/0
+	float ambientColor[4] = {};       // scene ambient rgb + alpha
+	float materialAmbient[4] = {};    // rgb + material alpha
+	float materialDiffuse[4] = {};    // rgb, a = 1
+	float materialSpecular[4] = {};   // rgb, a = specular coefficient
+	float materialEmissive[4] = {};   // rgb, a = 1
+	// xyz: camera position in world space (inverse view
+	// translation). w: lighting enabled 1/0. In view space the
+	// camera is the origin, so view-space relighting needs no
+	// camera uniform; this is for world-space math.
+	float cameraPos[4] = {};
+	// x: materialupdate bits (1 ambient, 2 diffuse, 4 specular
+	// taken from vertex color), y: secondary color (lmode),
+	// z: first prim carried vertex color 1/0, w: valid 1/0.
+	float lightState[4] = {};
+	// Exact projection coefficients (proj[0], proj[5], proj[8],
+	// proj[9]) for view-position reconstruction: with dist =
+	// near * pow(256, sampler3.r + sampler3.a/255) and
+	// ndc = uv * 2 - 1, viewPos = vec3(dist * (ndc.x + z) / x,
+	// dist * (ndc.y + w) / y, -dist). No nominal-FOV guess.
+	// View space needs no view matrix (identity, camera at
+	// origin); cameraPos above covers world-space math.
+	float projParams[4] = {};
+};
+bool AdvanceGetLightState(AdvanceLightState *out);
+
 void AdvanceSetDepthTracking(bool enabled);
 bool AdvanceDepthTrackingEnabled();
-void AdvanceNoteDepthPrim();
+void AdvanceNoteDepthPrim(uint32_t vertTypeID = 0);
 bool AdvanceGetTrackedNearFar(float *nearZ, float *farZ);
 
 // Called at presentation BeginFrame (every host frame/vblank). Does
