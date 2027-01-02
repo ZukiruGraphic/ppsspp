@@ -229,3 +229,17 @@ luminance and divides it out of the frame (hue preserved, gain
 clamped, strength/mode controls; baked directional shading and AO
 are the same signal and cannot be separated, texture-baked AO
 stays). Both exclude UI via sampler7 and leave sky untouched.
+
+SSR accuracy: AdvanceSSR marches in screen space (projected uv,
+perspective-correct 1/dist, fine steps near the surface, binary
+refine) and accepts only on-screen hits — edge fade on both axes,
+front-facing hit normal with alpha 1 (sky never hits), adaptive
+thickness, stretch rejection. Off-screen geometry cannot reflect
+in SSR; those rays fade to no reflection instead of sampling
+clamped edge color (the stretched/pulled look). Defaults:
+Strength 0.9, Max Distance 6000, Thickness 80, Fresnel 1.0,
+Steps 48, Edge Fade 0.12. Saved slider values override defaults.
+
+SSAO: AdvanceSSAO is a view-space hemisphere kernel oriented by
+sampler4 normal, noise-rotated per pixel, with range check;
+sky and UI are excluded. Radius slider maps to view units.
