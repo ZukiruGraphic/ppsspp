@@ -65,11 +65,14 @@ in chain order; the ui_mask restore also returns the chain input.
 SSR reflects the chain input too, fades reflection on curved entity
 normals, and rejects self-hits / discontinuous thin-geometry hits so
 characters do not look stretched. Thin cutout cards (grass/flower
-billboards whose palette alpha is fully opaque, so capture sees a
-solid quad) are detected by a wide same-surface ring check in both
-SSR and SSAO and faded, so they do not paint ghost rectangles;
-blended textured draws without an alpha test also get an alpha
-mask in capture. SSAO weights both receiver and
+billboards) keep their alpha-test cutout shape in the G-buffer: the
+replay UV remap accepts a full-width card (uv 0.004..0.996) and only
+falls back to opaque when the raw uv range crosses an integer
+repeat boundary inside the triangle, which per-vertex remapping
+cannot represent. A wide same-surface ring check in both SSR and
+SSAO additionally fades thin cards, so they do not paint ghost
+rectangles; blended textured draws without an alpha test also get
+an alpha mask in capture. SSAO weights both receiver and
 occluder by alpha-cutout coverage (normal-alpha fraction nearby), so
 transparent foliage/fence texels neither receive nor cast full AO.
 | `sampler2` | previous frame (`UsePreviousFrame`) |

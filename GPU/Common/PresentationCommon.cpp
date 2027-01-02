@@ -1573,19 +1573,52 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 				for (int i = 0; i < 3; i++) {
 					us[i] = tri[i].uv[0];
 					vs[i] = tri[i].uv[1];
+				}
+				// Representable iff no integer boundary lies strictly
+				// inside the raw uv range: per-vertex fract() then
+				// interpolates across the same mask texels the color
+				// pass sampled. The old fract-span > 0.9 test also
+				// rejected full-width cutout cards (uv 0.004..0.996,
+				// the MHP2G quest flower/grass quads), forcing them
+				// opaque in the G-buffer: solid rectangles in the
+				// normal buffer and SSAO/SSR ghost quads, even though
+				// the decoded mask was mostly discard. A span of
+				// exactly 1 (0..1) is fine: atlas interpolation walks
+				// the whole mask row, matching repeat sampling.
+				auto crossesBoundary = [](float a, float b, float c) {
+					const float lo = std::min({a, b, c});
+					const float hi = std::max({a, b, c});
+					return std::ceil(lo + 0.0001f) < hi - 0.0001f;
+				};
+				bool representable = true;
+				if (!draw.alphaClampS && crossesBoundary(us[0], us[1], us[2])) {
+					representable = false;
+				}
+				if (!draw.alphaClampT && crossesBoundary(vs[0], vs[1], vs[2])) {
+					representable = false;
+				}
+				for (int i = 0; i < 3; i++) {
 					if (!draw.alphaClampS) {
 						us[i] -= std::floor(us[i]);
+						// uv exactly on an integer (card edge at 1.0)
+						// fracts to 0, which would sample the mask's
+						// first texel instead of its last and stretch
+						// the edge column across the quad. Keep the
+						// endpoint at 1 when the range reaches it.
+						if (us[i] == 0.0f && tri[i].uv[0] > 0.0f &&
+								std::max({tri[0].uv[0], tri[1].uv[0], tri[2].uv[0]}) -
+								std::min({tri[0].uv[0], tri[1].uv[0], tri[2].uv[0]}) > 0.5f) {
+							us[i] = 1.0f;
+						}
 					}
 					if (!draw.alphaClampT) {
 						vs[i] -= std::floor(vs[i]);
+						if (vs[i] == 0.0f && tri[i].uv[1] > 0.0f &&
+								std::max({tri[0].uv[1], tri[1].uv[1], tri[2].uv[1]}) -
+								std::min({tri[0].uv[1], tri[1].uv[1], tri[2].uv[1]}) > 0.5f) {
+							vs[i] = 1.0f;
+						}
 					}
-				}
-				bool representable = true;
-				if (!draw.alphaClampS && std::max({us[0], us[1], us[2]}) - std::min({us[0], us[1], us[2]}) > 0.9f) {
-					representable = false;
-				}
-				if (!draw.alphaClampT && std::max({vs[0], vs[1], vs[2]}) - std::min({vs[0], vs[1], vs[2]}) > 0.9f) {
-					representable = false;
 				}
 				for (int i = 0; i < 3; i++) {
 					if (!representable) {
