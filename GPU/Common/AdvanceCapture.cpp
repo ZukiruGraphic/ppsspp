@@ -1563,18 +1563,22 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		// mountain ring around a village, cubemap shells) is
 		// depth-writing, so the no-depth-write exclusion misses
 		// it, and its normal/vertex color leak into the sky area
-		// where dirlight/post effects treat it as a surface. It
-		// cannot be separated by distance alone (far buildings
-		// sit at the same range), but backdrop triangles are
-		// huge on screen while building/entity triangles at that
-		// distance are small. Drop far triangles covering more
-		// than ~0.2% of the screen: replay then leaves the
-		// vec4(0) clear there, so normal/material/vcolor read 0
-		// like true sky. Foreground ground triangles are equally
-		// huge but near (log depth low), so they stay. Capture
-		// depth mode is unaffected in practice: presentation
-		// depth is the reference and is never reclassified.
-		if (allFrontW && centroidLinearDepth > 0.75f && std::fabs(area2) > 0.008f) {
+		// where dirlight/post effects treat it as a surface.
+		// Measured in the MHP2G village (per-draw log of every
+		// far large triangle): backdrop draws sit at log depth
+		// 1.13..1.42 (distance beyond ~500x near), while the
+		// farthest building roof triangles reach only ~1.00.
+		// An earlier 0.75 threshold deleted those roof
+		// triangles, leaving black holes in buildings. Drop
+		// triangles past log depth 1.05 (~340x near) covering
+		// more than ~0.2% of the screen: replay then leaves
+		// the vec4(0) clear there, so normal/material/vcolor
+		// read 0 like true sky. The area condition keeps small
+		// distant geometry (mountain peaks, far entities).
+		// Capture depth mode is unaffected in practice:
+		// presentation depth is the reference and is never
+		// reclassified.
+		if (allFrontW && centroidLinearDepth > 1.05f && std::fabs(area2) > 0.008f) {
 			if (compact) {
 				frame.vertsCompact.resize(base);
 			} else {

@@ -123,8 +123,8 @@ lighting/reflection on the alpha, e.g.
 back to the original color where it is 0, as AdvanceSunRelight and
 AdvanceSSR do. Backdrop geometry that does write depth (the
 mountain ring around a village) is classified as background too:
-capture drops far triangles (log depth above 0.75, distance beyond
-~64x the near plane) that cover a large screen area, which backdrop
+capture drops far triangles (log depth above 1.05, distance beyond
+~340x the near plane) that cover a large screen area, which backdrop
 slabs do and far buildings/entities do not, leaving the vec4(0)
 clear so sampler4/5/6 read 0 on the backdrop like true sky.
 Presentation depth (sampler3) is not reclassified.
