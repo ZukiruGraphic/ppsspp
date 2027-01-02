@@ -60,7 +60,7 @@ post shader settings.
 | `sampler1` | original frame color |
 | `sampler2` | previous frame (`UsePreviousFrame`) |
 | `sampler3` | depth: log-encoded view depth in `.r` (`log(dist/near)/log(256)`, 0 near, 1 at near*256; recover distance as `near * pow(256, .r)`), raw depth in `.g`, display depth `pow(.r, 1.8)` in `.b`, sub-code fraction in `.a` (`.r + .a/255` is the precise value) |
-| `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera) |
+| `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera), alpha 1 on physical geometry. Sky/cubemap/background and clear areas have no normal: `vec4(0,0,0,0)` — test `texture2D(sampler4, uv).a < 0.5` and skip lighting/reflection there |
 | `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
 | `sampler6` | vertex color rgba |
 | `sampler7` | ui_mask: alpha-weighted 1 where UI/HUD/text/icons (through-mode draws) cover the pixel, 0 for 3D world and sky/cubemap/background. Transparent UI texels are cut by the alpha mask; fullscreen overlays below 0.1 alpha are ignored |
@@ -113,6 +113,17 @@ Keeping effects off the UI: sample sampler7 and mix back to the
 original color, `mix(effect, original, ui)`. AdvanceSSR and
 AdvanceSunRelight do this by default; AdvanceUIMaskView shows the
 mask (white/magenta = UI, black/dim = 3D + sky).
+
+Keeping effects off the sky: sampler4 is `vec4(0)` wherever no
+physical geometry was captured (sky/cubemap/background draws write
+no depth and are excluded from capture; the replay clears to 0 and
+the reconstruction fallback writes 0 at cleared depth). Gate
+lighting/reflection on the alpha, e.g.
+`float hasNormal = step(0.5, texture2D(sampler4, uv).a);` and mix
+back to the original color where it is 0, as AdvanceSunRelight and
+AdvanceSSR do. Distant background geometry that does write depth
+(mountain slabs) is physical and keeps its real normal (alpha 1),
+so it still relights. Normal debug views display sky as black.
 
 `u_depthParams` is `(near, far, autoNear, autoFar)`. Near/far are the
 game's actual projection near/far (tracked once per frame from the
@@ -203,3 +214,11 @@ not needed for the normal buffer, which is always vertex geometry.
 Extracts land in `PSP/SHADERS/ADVANCE/RAW/<GAMEID>/<timestamp>/`:
 `color.png`, `depth.png`, `normal.png`, `material.png`, `lights.json`,
 `drawcalls.json`, and `textures/`.
+
+Sample pack debug/effect shaders: AdvanceVColorView shows the raw
+base vertex color (sampler6) before texture blending;
+AdvanceRemoveAO estimates baked AO/shading from vertex-color
+luminance and divides it out of the frame (hue preserved, gain
+clamped, strength/mode controls; baked directional shading and AO
+are the same signal and cannot be separated, texture-baked AO
+stays). Both exclude UI via sampler7 and leave sky untouched.

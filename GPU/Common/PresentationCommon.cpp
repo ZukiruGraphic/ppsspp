@@ -1098,6 +1098,13 @@ float logDepthSmooth(vec2 uv, vec2 perp, float ref) {
 }
 void main() {
 	vec2 uv = v_texcoord0;
+	// Raw depth 1 = cleared sky/background: no physical surface,
+	// so no normal. vec4(0) (alpha 0) is the no-geometry marker,
+	// same as the capture replay clear.
+	if (texture2D(sampler0, uv).g >= 0.9999) {
+		gl_FragColor = vec4(0.0);
+		return;
+	}
 	float lc = logDepth(uv);
 	// Wider footprint farther away, where one depth code spans
 	// more screen rows and contour bands get dense.
@@ -1656,9 +1663,13 @@ bool PresentationCommon::PrepareAdvanceGBuffer(int w, int h, const AdvanceCaptur
 		const char *tag;
 		uint32_t need;
 	};
+	// Normal clears to vec4(0): sky/cubemap/background draws are not
+	// captured (no depth write), so untouched texels have no physical
+	// normal. Alpha 0 is the "no geometry" marker shaders test;
+	// clearing to facing blue made dirlight relight the sky.
 	const Pass passes[4] = {
 		{ advanceDepthFramebuffer_, 0.0f, 0xFF00FFFF, "AdvanceGDepth", ADVANCE_NEED_DEPTH },
-		{ advanceNormalFramebuffer_, 1.0f, 0xFFFF8080, "AdvanceGNormal", ADVANCE_NEED_NORMAL },
+		{ advanceNormalFramebuffer_, 1.0f, 0x00000000, "AdvanceGNormal", ADVANCE_NEED_NORMAL },
 		{ advanceMaterialFramebuffer_, 2.0f, 0x00000000, "AdvanceGMaterial", ADVANCE_NEED_MATERIAL },
 		{ advanceVertexColorFramebuffer_, 3.0f, 0x00000000, "AdvanceGVColor", ADVANCE_NEED_VCOLOR },
 	};
@@ -1976,7 +1987,30 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	}
 	// Bind only the passes that were actually replayed; everything
 	// else gets the source color placeholder so shaders still sample
-	// something defined.
+	// something defined. Normal and ui_mask are the exceptions:
+	// their "nothing here" value is 0, so they bind a transparent
+	// black texel instead (normal alpha 0 = no geometry/sky).
+	auto bindTransparent = [&](int slot) {
+		if (!advanceBlackTexture_) {
+			static const uint8_t transparent[4] = {0, 0, 0, 0};
+			Draw::TextureDesc desc{};
+			desc.type = Draw::TextureType::LINEAR2D;
+			desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+			desc.width = 1;
+			desc.height = 1;
+			desc.depth = 1;
+			desc.mipLevels = 1;
+			desc.generateMips = false;
+			desc.tag = "advance_transparent";
+			desc.initData.push_back(transparent);
+			advanceBlackTexture_ = draw_->CreateTexture(desc);
+		}
+		if (advanceBlackTexture_) {
+			draw_->BindTexture(slot, advanceBlackTexture_);
+		} else {
+			BindSource(slot, false);
+		}
+	};
 	const bool captureDepth = advanceCaptureMode_ && (advanceCaptureNeeds_ & ADVANCE_NEED_DEPTH) != 0;
 	if (((captureDepth ? advanceGBufferValid_ : advanceBuffersValid_)) && (advanceNeeds_ & ADVANCE_NEED_DEPTH) && advanceDepthFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceDepthFramebuffer_, 3, Draw::Aspect::COLOR_BIT, 0);
@@ -1986,7 +2020,7 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	if ((advanceGBufferValid_ || advanceBuffersValid_) && (advanceNeeds_ & ADVANCE_NEED_NORMAL) && advanceNormalFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceNormalFramebuffer_, 4, Draw::Aspect::COLOR_BIT, 0);
 	} else {
-		BindSource(4, false);
+		bindTransparent(4);
 	}
 	if (advanceGBufferValid_ && (advanceNeeds_ & ADVANCE_NEED_MATERIAL) && advanceMaterialFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceMaterialFramebuffer_, 5, Draw::Aspect::COLOR_BIT, 0);
@@ -2009,27 +2043,8 @@ void PresentationCommon::BindAdvanceSamplers(const ShaderInfo *shaderInfo, Draw:
 	if (advanceGBufferValid_ && (advanceNeeds_ & ADVANCE_NEED_UIMASK) && advanceUIMaskFramebuffer_) {
 		draw_->BindFramebufferAsTexture(advanceUIMaskFramebuffer_, 7, Draw::Aspect::COLOR_BIT, 0);
 	} else {
-		// No UI captured: mask must read 0 everywhere, not the
-		// source color placeholder the other buffers use.
-		if (!advanceBlackTexture_) {
-			static const uint8_t black[4] = {0, 0, 0, 255};
-			Draw::TextureDesc desc{};
-			desc.type = Draw::TextureType::LINEAR2D;
-			desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
-			desc.width = 1;
-			desc.height = 1;
-			desc.depth = 1;
-			desc.mipLevels = 1;
-			desc.generateMips = false;
-			desc.tag = "advance_black";
-			desc.initData.push_back(black);
-			advanceBlackTexture_ = draw_->CreateTexture(desc);
-		}
-		if (advanceBlackTexture_) {
-			draw_->BindTexture(7, advanceBlackTexture_);
-		} else {
-			BindSource(7, false);
-		}
+		// No UI captured: mask must read 0 everywhere.
+		bindTransparent(7);
 	}
 	draw_->BindSamplerStates(6, 1, &samplerNearest_);
 	draw_->BindSamplerStates(7, 1, &samplerNearest_);
