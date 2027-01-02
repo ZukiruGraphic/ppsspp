@@ -62,7 +62,7 @@ post shader settings.
 | `sampler3` | depth: log-encoded view depth in `.r` (`log(dist/near)/log(256)`, 0 near, 1 at near*256; recover distance as `near * pow(256, .r)`), raw depth in `.g`, display depth `pow(.r, 1.8)` in `.b`, sub-code fraction in `.a` (`.r + .a/255` is the precise value) |
 | `sampler4` | normal: view-space, encoded rgb (`0.5,0.5,1.0` faces the camera), alpha 1 on physical geometry. Sky/cubemap/background and clear areas have no normal: `vec4(0,0,0,0)` — test `texture2D(sampler4, uv).a < 0.5` and skip lighting/reflection there |
 | `sampler5` | material: diffuse albedo rgb (no texture), specular mask a |
-| `sampler6` | vertex color rgba |
+| `sampler6` | vertex color rgba; alpha 0 (vec4(0)) on sky/background, values on real geometry unchanged |
 | `sampler7` | ui_mask: alpha-weighted 1 where UI/HUD/text/icons (through-mode draws) cover the pixel, 0 for 3D world and sky/cubemap/background. Transparent UI texels are cut by the alpha mask; fullscreen overlays below 0.1 alpha are ignored |
 
 Uniforms: `u_texelDelta`, `u_pixelDelta`, `u_time`, `u_timeDelta`,
@@ -121,9 +121,14 @@ the reconstruction fallback writes 0 at cleared depth). Gate
 lighting/reflection on the alpha, e.g.
 `float hasNormal = step(0.5, texture2D(sampler4, uv).a);` and mix
 back to the original color where it is 0, as AdvanceSunRelight and
-AdvanceSSR do. Distant background geometry that does write depth
-(mountain slabs) is physical and keeps its real normal (alpha 1),
-so it still relights. Normal debug views display sky as black.
+AdvanceSSR do. Backdrop geometry that does write depth (the
+mountain ring around a village) is classified as background too:
+capture drops far triangles (log depth above 0.75, distance beyond
+~64x the near plane) that cover a large screen area, which backdrop
+slabs do and far buildings/entities do not, leaving the vec4(0)
+clear so sampler4/5/6 read 0 on the backdrop like true sky.
+Presentation depth (sampler3) is not reclassified.
+Normal debug views display sky/background as black.
 
 `u_depthParams` is `(near, far, autoNear, autoFar)`. Near/far are the
 game's actual projection near/far (tracked once per frame from the

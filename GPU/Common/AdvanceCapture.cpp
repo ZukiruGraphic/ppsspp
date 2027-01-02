@@ -1014,7 +1014,6 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		return;
 	}
 	const uint32_t needs = g_advanceNeeds.load();
-	const bool needDepth = (needs & ADVANCE_NEED_DEPTH) != 0;
 	const bool needNormal = (needs & ADVANCE_NEED_NORMAL) != 0;
 	const bool needMaterial = (needs & ADVANCE_NEED_MATERIAL) != 0;
 	const bool needVColor = (needs & ADVANCE_NEED_VCOLOR) != 0;
@@ -1291,11 +1290,11 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 		// for standard projections (proj[11] == -1).
 		const float viewDist = p[11] < 0.0f ? -view[2] : view[2];
 		float linearDepth = 0.0f;
-		if (!needDepth) {
-			// Hybrid mode: depth comes from presentation, capture
-			// only fills normal/material/vcolor. Skip the per-vertex
-			// log() entirely.
-		} else if (hasNearFar) {
+		if (hasNearFar) {
+			// Always carried in normal.w, even in hybrid mode where
+			// sampler3 comes from presentation: the replay passes
+			// use it to classify sky/background geometry (see
+			// the backdrop classification in emitTri).
 			// Log-encoded depth: log(dist/near) / log(256), the
 			// same encoding the presentation depth pass writes.
 			// Linear normalized depth in an RGBA8 texture quantizes
@@ -1558,6 +1557,30 @@ static void AdvanceCaptureRecordPrimImpl(const void *verts, const void *inds, GE
 				frame.verts.resize(base);
 			}
 			frame.culledTris++;
+			return;
+		}
+		// Sky/background classification: backdrop geometry (the
+		// mountain ring around a village, cubemap shells) is
+		// depth-writing, so the no-depth-write exclusion misses
+		// it, and its normal/vertex color leak into the sky area
+		// where dirlight/post effects treat it as a surface. It
+		// cannot be separated by distance alone (far buildings
+		// sit at the same range), but backdrop triangles are
+		// huge on screen while building/entity triangles at that
+		// distance are small. Drop far triangles covering more
+		// than ~0.2% of the screen: replay then leaves the
+		// vec4(0) clear there, so normal/material/vcolor read 0
+		// like true sky. Foreground ground triangles are equally
+		// huge but near (log depth low), so they stay. Capture
+		// depth mode is unaffected in practice: presentation
+		// depth is the reference and is never reclassified.
+		if (allFrontW && centroidLinearDepth > 0.75f && std::fabs(area2) > 0.008f) {
+			if (compact) {
+				frame.vertsCompact.resize(base);
+			} else {
+				frame.verts.resize(base);
+			}
+			frame.skippedDraws++;
 			return;
 		}
 		// Area-weighted depth histogram for the auto range (see
